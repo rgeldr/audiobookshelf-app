@@ -519,10 +519,18 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
     val previousMediaItemId = currentPlaybackSession?.mediaItemId
     currentPlaybackSession = playbackSession
-    if (previousMediaItemId != playbackSession.mediaItemId) {
-      ResumePauseClock.clear(DeviceManager.dbManager)
+    when (
+            pauseClockOnPrepare(
+                    previousMediaItemId,
+                    playbackSession.mediaItemId,
+                    DeviceManager.dbManager.getResumePauseClock()?.mediaItemId
+            )
+    ) {
+      PauseClockOnPrepare.Clear -> ResumePauseClock.clear(DeviceManager.dbManager)
+      PauseClockOnPrepare.Rehydrate ->
+              ResumePauseClock.rehydrateIfMatching(DeviceManager.dbManager, playbackSession.mediaItemId)
+      PauseClockOnPrepare.Keep -> {}
     }
-    ResumePauseClock.rehydrateIfMatching(DeviceManager.dbManager, playbackSession.mediaItemId)
     DeviceManager.setLastPlaybackSession(
             playbackSession
     ) // Save playback session to use when app is closed
@@ -623,6 +631,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
               tag,
               "Prepare complete for session ${currentPlaybackSession?.displayTitle} | ${currentPlayer.mediaItemCount}"
       )
+      if (playWhenReady) ResumePauseClock.markExplicitUserResume()
       currentPlayer.playWhenReady = playWhenReady
       currentPlayer.setPlaybackSpeed(playbackRateToUse)
 
@@ -633,6 +642,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       val mediaType = playbackSession.mediaType
       Log.d(tag, "Loading cast player $currentTrackIndex $currentTrackTime $mediaType")
 
+      if (playWhenReady) ResumePauseClock.markExplicitUserResume()
       castPlayer?.load(
               mediaItems,
               currentTrackIndex,
@@ -1594,6 +1604,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       Log.d(tag, "Already playing")
       return
     }
+    ResumePauseClock.markExplicitUserResume()
     val durationMs = currentItemDurationMs()
     val positionMs = currentPlayer.currentPosition
     if (shouldReplayFromStart(loadedPlayer(), positionMs, durationMs)) {
@@ -1620,6 +1631,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
   }
 
   fun seekPlayer(time: Long) {
+    ResumePauseClock.markUserSeek()
     var timeToSeek = time
     Log.d(tag, "seekPlayer mediaCount = ${currentPlayer.mediaItemCount} | $timeToSeek")
     if (timeToSeek < 0) {

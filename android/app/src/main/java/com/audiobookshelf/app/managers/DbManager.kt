@@ -412,7 +412,11 @@ class DbManager {
   }
 
   fun getResumePauseClock(): ResumePauseClockState? {
-    return Paper.book("resumePauseClock").read("current")
+    return try {
+      Paper.book("resumePauseClock").read("current")
+    } catch (_: Throwable) {
+      null
+    }
   }
 
   fun clearResumePauseClock() {

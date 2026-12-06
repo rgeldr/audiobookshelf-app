@@ -43,6 +43,84 @@ class ResumeRewindTest {
   }
 
   @Test
+  fun pauseDurationMs_rebootResetsElapsedRealtime() {
+    // elapsedRealtime starts over after reboot, so a stored anchor can be ahead of now.
+    assertNull(pauseDurationMs(pausedAtElapsedRealtime = 50_000_000L, nowElapsedRealtime = 1_000L))
+  }
+
+  @Test
+  fun pauseDurationMs_discardsClockWhenWallAndElapsedDiverge() {
+    val pausedAtElapsed = 5_000_000L
+    val nowElapsed = 5_400_000L
+    val pausedAtWall = 1_700_000_000_000L
+    val nowWall = pausedAtWall + 90 * 60_000L
+    assertNull(
+            pauseDurationMs(
+                    pausedAtElapsedRealtime = pausedAtElapsed,
+                    nowElapsedRealtime = nowElapsed,
+                    pausedAtWallClockMs = pausedAtWall,
+                    nowWallClockMs = nowWall
+            )
+    )
+  }
+
+  @Test
+  fun pauseClockOnPrepare_coldStartKeepsSameBookAndDropsADifferentBook() {
+    assertEquals(
+            PauseClockOnPrepare.Rehydrate,
+            pauseClockOnPrepare(previousMediaItemId = null, nextMediaItemId = "book-a", storedMediaItemId = "book-a")
+    )
+    assertEquals(
+            PauseClockOnPrepare.Clear,
+            pauseClockOnPrepare(previousMediaItemId = null, nextMediaItemId = "book-b", storedMediaItemId = "book-a")
+    )
+    assertEquals(
+            PauseClockOnPrepare.Clear,
+            pauseClockOnPrepare(previousMediaItemId = "book-a", nextMediaItemId = "book-b", storedMediaItemId = "book-a")
+    )
+    assertEquals(
+            PauseClockOnPrepare.Keep,
+            pauseClockOnPrepare(previousMediaItemId = "book-a", nextMediaItemId = "book-a", storedMediaItemId = null)
+    )
+  }
+
+  @Test
+  fun userSeekWhilePausedClearsClockButPrepareSeekDoesNot() {
+    assertTrue(userSeekClearsPauseClock(userInitiatedSeek = true, playWhenReady = false))
+    assertFalse(userSeekClearsPauseClock(userInitiatedSeek = true, playWhenReady = true))
+    assertFalse(userSeekClearsPauseClock(userInitiatedSeek = false, playWhenReady = false))
+  }
+
+  @Test
+  fun audioFocusAutoResumeSkipsRewindUntilTheUserPressesPlay() {
+    assertTrue(shouldSkipAudioFocusAutoResume(audioFocusLoss = true, explicitUserResume = false))
+    assertFalse(shouldSkipAudioFocusAutoResume(audioFocusLoss = true, explicitUserResume = true))
+    assertFalse(shouldSkipAudioFocusAutoResume(audioFocusLoss = false, explicitUserResume = false))
+  }
+
+  @Test
+  fun playingDiscontinuityDoesNotCountAsAResume() {
+    assertTrue(
+            discontinuitySuppressesResumeRewind(
+                    Player.DISCONTINUITY_REASON_AUTO_TRANSITION,
+                    playWhenReady = true
+            )
+    )
+    assertTrue(
+            discontinuitySuppressesResumeRewind(
+                    Player.DISCONTINUITY_REASON_SEEK,
+                    playWhenReady = true
+            )
+    )
+    assertFalse(
+            discontinuitySuppressesResumeRewind(
+                    Player.DISCONTINUITY_REASON_SEEK,
+                    playWhenReady = false
+            )
+    )
+  }
+
+  @Test
   fun clampRewindMs_limitsByChapterOrTrack() {
     assertEquals(15_000L, clampRewindMs(15_000L, currentTimeMs = 20_000L, chapterStartMs = null, trackStartMs = null))
     assertEquals(5_000L, clampRewindMs(15_000L, currentTimeMs = 5_000L, chapterStartMs = null, trackStartMs = null))
@@ -84,9 +162,10 @@ class ResumeRewindTest {
   }
 
   @Test
-  fun shouldRecordPauseClock_skipsAudioFocusLossOnly() {
-    assertFalse(shouldRecordPauseClock(Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS))
+  fun shouldRecordPauseClock_keepsAudioFocusForAnExplicitLaterPlay() {
+    assertTrue(shouldRecordPauseClock(Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS))
+    assertTrue(pauseClockFromAudioFocus(Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS))
+    assertFalse(pauseClockFromAudioFocus(Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST))
     assertTrue(shouldRecordPauseClock(Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST))
-    assertTrue(shouldRecordPauseClock(Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY))
   }
 }

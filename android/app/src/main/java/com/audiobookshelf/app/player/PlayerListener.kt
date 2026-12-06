@@ -48,12 +48,22 @@ class PlayerListener(var playerNotificationService:PlayerNotificationService) : 
     newPosition: Player.PositionInfo,
     reason: Int
   ) {
+    val playing = playerNotificationService.currentPlayer
+    Log.d(tag, "onPositionDiscontinuity: oldPosition=${oldPosition.positionMs}/${oldPosition.mediaItemIndex}, newPosition=${newPosition.positionMs}/${newPosition.mediaItemIndex}, isPlaying=${playing.isPlaying}, reason=$reason")
     if (reason == Player.DISCONTINUITY_REASON_SEEK) {
-      Log.d(tag, "onPositionDiscontinuity: oldPosition=${oldPosition.positionMs}/${oldPosition.mediaItemIndex}, newPosition=${newPosition.positionMs}/${newPosition.mediaItemIndex}, isPlaying=${playerNotificationService.currentPlayer.isPlaying} reason=SEEK")
       playerNotificationService.mediaProgressSyncer.seek()
+    }
+    val seekDiscontinuity =
+            reason == Player.DISCONTINUITY_REASON_SEEK ||
+                    reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT
+    if (
+            seekDiscontinuity &&
+                    userSeekClearsPauseClock(ResumePauseClock.consumeUserSeek(), playing.playWhenReady)
+    ) {
       ResumePauseClock.clear(DeviceManager.dbManager)
-    } else {
-      Log.d(tag, "onPositionDiscontinuity: oldPosition=${oldPosition.positionMs}/${oldPosition.mediaItemIndex}, newPosition=${newPosition.positionMs}/${newPosition.mediaItemIndex}, isPlaying=${playerNotificationService.currentPlayer.isPlaying}, reason=$reason")
+    }
+    if (discontinuitySuppressesResumeRewind(reason, playing.playWhenReady)) {
+      ResumePauseClock.suppressNextResumeRewind = true
     }
   }
 
@@ -62,6 +72,7 @@ class PlayerListener(var playerNotificationService:PlayerNotificationService) : 
 
     val player = playerNotificationService.currentPlayer
 
+    if (ResumePauseClock.applyingRewind) return
     if (!isPlaying && player.playbackState == Player.STATE_BUFFERING) {
       AbsLogger.info(tag, "isPlaying=false ignored because the player is buffering")
       Log.d(tag, "onIsPlayingChanged: Pause event when buffering is ignored")
@@ -78,9 +89,16 @@ class PlayerListener(var playerNotificationService:PlayerNotificationService) : 
     DeviceManager.widgetUpdater?.onPlayerChanged(playerNotificationService)
 
     if (isPlaying) {
-      applyResumeRewindIfNeeded()
+      if (ResumePauseClock.consumeSuppressNextResumeRewind()) {
+        ResumePauseClock.consumeExplicitUserResume()
+      } else {
+        applyResumeRewindIfNeeded()
+      }
     } else {
-      recordPauseClockIfNeeded()
+      if (!player.playWhenReady) {
+        ResumePauseClock.suppressNextResumeRewind = false
+        recordPauseClockIfNeeded()
+      }
       val snapshot =
               when (player.playbackState) {
                 Player.STATE_ENDED -> PlaybackSnapshot.Ended
@@ -129,7 +147,29 @@ class PlayerListener(var playerNotificationService:PlayerNotificationService) : 
   }
 
   private fun applyResumeRewindIfNeeded() {
-    val pauseMs = ResumePauseClock.currentPauseDurationMs() ?: return
+    if (ResumePauseClock.applyingRewind) return
+    ResumePauseClock.applyingRewind = true
+    try {
+      applyResumeRewind()
+    } finally {
+      ResumePauseClock.applyingRewind = false
+    }
+  }
+
+  private fun applyResumeRewind() {
+    val explicit = ResumePauseClock.consumeExplicitUserResume()
+    if (shouldSkipAudioFocusAutoResume(ResumePauseClock.audioFocusLoss, explicit)) {
+      Log.d(tag, "Skipping resume rewind for audio-focus auto-resume")
+      ResumePauseClock.clear(DeviceManager.dbManager)
+      return
+    }
+    val pauseMs = ResumePauseClock.currentPauseDurationMs()
+    if (pauseMs == null) {
+      if (ResumePauseClock.pausedAtElapsedRealtime > 0L) {
+        ResumePauseClock.clear(DeviceManager.dbManager)
+      }
+      return
+    }
     val disabled = DeviceManager.deviceData.deviceSettings?.disableAutoRewind == true
     val replayFromStart = playerNotificationService.shouldSkipResumeRewindOnPlay()
     if (replayFromStart) {
@@ -151,17 +191,16 @@ class PlayerListener(var playerNotificationService:PlayerNotificationService) : 
         playerNotificationService.seekBackward(seekBackTime)
       }
     }
+    ResumePauseClock.suppressNextResumeRewind = false
     ResumePauseClock.clear(DeviceManager.dbManager)
   }
 
   private fun recordPauseClockIfNeeded() {
-    if (!shouldRecordPauseClock(lastPausingPlayWhenReadyReason)) {
-      Log.d(tag, "Skipping pause clock for audio-focus-loss pause")
-      return
-    }
+    if (!shouldRecordPauseClock(lastPausingPlayWhenReadyReason)) return
     val mediaItemId = playerNotificationService.currentPlaybackSession?.mediaItemId ?: return
-    Log.d(tag, "Recording resume pause clock for $mediaItemId")
-    ResumePauseClock.record(DeviceManager.dbManager, mediaItemId)
+    val audioFocus = pauseClockFromAudioFocus(lastPausingPlayWhenReadyReason)
+    Log.d(tag, "Recording resume pause clock for $mediaItemId audioFocus=$audioFocus")
+    ResumePauseClock.record(DeviceManager.dbManager, mediaItemId, audioFocusLoss = audioFocus)
   }
 
   override fun onEvents(player: Player, events: Player.Events) {
