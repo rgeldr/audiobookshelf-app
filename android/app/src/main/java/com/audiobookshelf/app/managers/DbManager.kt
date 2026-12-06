@@ -5,6 +5,7 @@ import android.util.Log
 import com.audiobookshelf.app.data.*
 import com.audiobookshelf.app.models.DownloadItem
 import com.audiobookshelf.app.player.ResumeBookmark
+import com.audiobookshelf.app.player.ResumePauseClockState
 import com.audiobookshelf.app.plugins.AbsLog
 import com.audiobookshelf.app.plugins.AbsLogger
 import io.paperdb.Paper
@@ -404,6 +405,22 @@ class DbManager {
 
   fun clearResumeBookmark() {
     Paper.book("resumeBookmark").delete("current")
+  }
+
+  fun saveResumePauseClock(state: ResumePauseClockState) {
+    Paper.book("resumePauseClock").write("current", state)
+  }
+
+  fun getResumePauseClock(): ResumePauseClockState? {
+    return try {
+      Paper.book("resumePauseClock").read("current")
+    } catch (_: Throwable) {
+      null
+    }
+  }
+
+  fun clearResumePauseClock() {
+    Paper.book("resumePauseClock").delete("current")
   }
   fun removePlaybackSession(playbackSessionId: String) {
     Paper.book("playbackSession").delete(playbackSessionId)

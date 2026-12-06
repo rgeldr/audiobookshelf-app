@@ -517,7 +517,20 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       playerNotificationManager.setPlayer(castPlayer)
     }
 
+    val previousMediaItemId = currentPlaybackSession?.mediaItemId
     currentPlaybackSession = playbackSession
+    when (
+            pauseClockOnPrepare(
+                    previousMediaItemId,
+                    playbackSession.mediaItemId,
+                    DeviceManager.dbManager.getResumePauseClock()?.mediaItemId
+            )
+    ) {
+      PauseClockOnPrepare.Clear -> ResumePauseClock.clear(DeviceManager.dbManager)
+      PauseClockOnPrepare.Rehydrate ->
+              ResumePauseClock.rehydrateIfMatching(DeviceManager.dbManager, playbackSession.mediaItemId)
+      PauseClockOnPrepare.Keep -> {}
+    }
     DeviceManager.setLastPlaybackSession(
             playbackSession
     ) // Save playback session to use when app is closed
@@ -618,6 +631,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
               tag,
               "Prepare complete for session ${currentPlaybackSession?.displayTitle} | ${currentPlayer.mediaItemCount}"
       )
+      if (playWhenReady) ResumePauseClock.markExplicitUserResume()
       currentPlayer.playWhenReady = playWhenReady
       currentPlayer.setPlaybackSpeed(playbackRateToUse)
 
@@ -628,6 +642,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       val mediaType = playbackSession.mediaType
       Log.d(tag, "Loading cast player $currentTrackIndex $currentTrackTime $mediaType")
 
+      if (playWhenReady) ResumePauseClock.markExplicitUserResume()
       castPlayer?.load(
               mediaItems,
               currentTrackIndex,
@@ -1170,6 +1185,23 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     return currentPlaybackSession?.getChapterForTime(this.getCurrentTime())
   }
 
+  fun chapterStartMsForResumeRewind(): Long? = getCurrentBookChapter()?.startMs
+
+  fun trackStartMsForResumeRewind(): Long? {
+    val session = currentPlaybackSession ?: return null
+    if (session.chapters.isNotEmpty()) return null
+    if (session.audioTracks.size <= 1) return null
+    return getCurrentTrackStartOffsetMs()
+  }
+
+  fun shouldSkipResumeRewindOnPlay(): Boolean {
+    if (!::currentPlayer.isInitialized) return false
+    val durationMs = currentItemDurationMs()
+    val positionMs = currentPlayer.currentPosition
+    val player = loadedPlayer()
+    return shouldReplayFromStart(player, positionMs, durationMs) || playRestartsFromBeginning(player)
+  }
+
   fun getEndTimeOfChapterOrTrack(): Long? {
     return getCurrentBookChapter()?.endMs ?: currentPlaybackSession?.getCurrentTrackEndTime()
   }
@@ -1572,6 +1604,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
       Log.d(tag, "Already playing")
       return
     }
+    ResumePauseClock.markExplicitUserResume()
     val durationMs = currentItemDurationMs()
     val positionMs = currentPlayer.currentPosition
     if (shouldReplayFromStart(loadedPlayer(), positionMs, durationMs)) {
@@ -1598,6 +1631,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
   }
 
   fun seekPlayer(time: Long) {
+    ResumePauseClock.markUserSeek()
     var timeToSeek = time
     Log.d(tag, "seekPlayer mediaCount = ${currentPlayer.mediaItemCount} | $timeToSeek")
     if (timeToSeek < 0) {
@@ -1701,7 +1735,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     mediaProgressSyncer.reset()
     clientEventEmitter?.onPlaybackClosed()
 
-    PlayerListener.lastPauseTime = 0
+    ResumePauseClock.clear(DeviceManager.dbManager)
     isClosed = true
     DeviceManager.widgetUpdater?.onPlayerClosed()
     stopForeground(Service.STOP_FOREGROUND_REMOVE)
