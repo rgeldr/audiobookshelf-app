@@ -85,14 +85,15 @@ The lock-screen/resume bookmark work (`.cursor/plans/lockscreen-pause-resume.md`
 
 **Pause duration:** `elapsedRealtime() - pausedAtElapsedRealtime` at resume time.
 
-### Rewind amounts
+### Rewind amounts (locked — Jason, 2026-12-06)
 
 | Pause duration | Rewind |
 | --- | ---: |
-| `≤ 5 * 60 * 1000` ms | **15 000** ms |
-| `> 5 * 60 * 1000` ms | **30 000** ms |
+| **< 10 s** | **0** (no rewind) |
+| **≥ 10 s and ≤ 5:00** | **15 000** ms |
+| **> 5:00** | **30 000** ms |
 
-Boundary: at **exactly** 5:00.000, treat as short bucket (**15 s**) — use `pauseDurationMs <= FIVE_MINUTES_MS`.
+Boundaries (unit-tested): `9_999` ms → 0; `10_000` ms → 15 s; `300_000` ms (5:00) → 15 s; `300_001` ms → 30 s.
 
 If **`disableAutoRewind`** is true → **0** ms (unchanged semantics).
 
@@ -102,7 +103,7 @@ Apply rewind to the **playback position after resume, before sync interval resta
 
 1. **Floor 0** (absolute book time).
 2. **Chapter floor:** if `getChapterForTime` is non-null, do not seek before **`chapter.startMs`** (preserve today’s behavior).
-3. **Track floor (multi-file books without chapters):** if chapters are empty and `audioTracks.size > 1`, also do not seek before **`currentTrack.startOffsetMs`** (extension of today; avoids crossing into the previous file).
+3. **Track floor (locked):** when **no chapters**, clamp at **`currentTrack.startOffsetMs`** for multi-file books; when chapters exist, **chapter start** clamp only (today’s behavior).
 
 Use existing **`seekPlayer` / `seekBackward`** so multi-track seek math stays centralized.
 
@@ -110,7 +111,8 @@ Use existing **`seekPlayer` / `seekBackward`** so multi-track seek math stays ce
 
 | Scenario | Behavior |
 | --- | --- |
-| **Very short pause / audio focus transient** | **Assumption (recommended):** Do **not** start the pause clock for **ExoPlayer pause reason `audio-focus-loss`** (`pauseReasonLabel` reason 2) when focus is later regained without the user pressing play. **Do** count pauses from user play/pause, notification, headset, and **reason 1 with a noted origin** (in-app, media session, etc.). **Optional debounce:** if pause duration **< 3 s** and origin was audio-focus or automatic, skip rewind (document in tests; Jason can drop debounce if he wants literal 15 s after any pause). |
+| **Very short pause** | Pauses **under 10 seconds** → **no** rewind (see table above). |
+| **Audio focus (navigation/maps)** | Do **not** record a pause clock for **`PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS`**; auto-resume after transient focus loss → **no** rewind. User/explicit pauses still record the clock and rewind on resume. |
 | **Seek while paused** | **Keep:** user seek cancels rewind (`lastPauseTime`/pause clock cleared) — same as today. |
 | **Stop vs pause** | `TransportButton.Stop` → **`PauseAndKeep`** (bookmark kept). Treat as pause for rewind. **`closePlayback`** (in-app Close, sleep timer, notification dismiss per fork rules) → **no** resume rewind; clear pause clock. |
 | **Switching books** | **`preparePlayer`** with a new session → **clear** pause clock; no rewind on first play of the new item. |
@@ -120,11 +122,12 @@ Use existing **`seekPlayer` / `seekBackward`** so multi-track seek math stays ce
 | **Cast** | Same listener path on phone ExoPlayer; Cast playback when session is on Chromecast — **follow today’s pattern** (no Cast-specific change unless testing shows dual-player gap). |
 | **Server sync** | Rewind runs in `onIsPlayingChanged` **before** `mediaProgressSyncer.play`. The **rewound position** is what subsequent sync ticks send (same as manual seek-then-play). **`positionToResume`** (bookmark vs server progress on cold start) is unchanged; rewind applies **after** the player is at the chosen resume position. |
 
-### Assumptions to confirm with Jason
+### Locked product decisions (Jason, 2026-12-06)
 
-1. **Audio-focus / <3 s debounce** — keep notification/navigation “dings” from causing a 15 s jump?
-2. **Chapter vs track clamp** — OK to add track boundary when no chapters?
-3. **iOS** — keep Android-only for now?
+1. **< 10 s** no rewind; **10 s–5:00** → 15 s; **> 5:00** → 30 s (boundary tests required).
+2. **Transient audio-focus** auto-resume → skip rewind; explicit/user pauses count.
+3. **Multi-file without chapters** → clamp at current **track/file** start.
+4. **Android only** — do not change iOS `PlayerTimeUtils`.
 
 ---
 
@@ -162,7 +165,8 @@ fun shouldApplyResumeRewind(
 **`computeResumeRewindMs`**
 
 - `disabled=true` → `0`
-- `pauseDurationMs=0` → `15_000` (or `0` if debounce adopted — test the chosen rule)
+- `pauseDurationMs=9_999` → `0`
+- `pauseDurationMs=10_000` → `15_000`
 - `pauseDurationMs=4 * 60 * 1000` → `15_000`
 - `pauseDurationMs=5 * 60 * 1000` → `15_000` (**exactly 5:00**)
 - `pauseDurationMs=5 * 60 * 1000 + 1` → `30_000`
@@ -267,13 +271,6 @@ Logcat tags: `PlayerListener`, `PlayerNotificationService` — look for rewind m
 - Upstream PR to `advplyr/audiobookshelf-app` (fork-only unless Jason requests)
 
 ---
-
-## Open questions for Jason
-
-1. Should **≤10 s** pauses (old behavior) stay **no rewind**, or strictly **15 s** for any pause over zero?
-2. Confirm **audio-focus** interruptions (maps/navigation) should **not** trigger the 15 s rewind when playback auto-resumes.
-3. For **multi-file books without chapter markers**, is clamping to **track start** (not just book 0) correct?
-4. Update **iOS** to the same 15/30/5 rule for parity?
 
 ---
 
