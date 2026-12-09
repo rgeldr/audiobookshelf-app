@@ -82,6 +82,35 @@ class AutoAdvanceSyncTest {
   }
 
   @Test
+  fun endedPlaybackDoesNotAlsoPauseSyncThePlayerPosition() {
+    assertFalse(shouldSyncPausePosition(PLAYBACK_STATE_ENDED))
+    assertTrue(shouldSyncPausePosition(3))
+  }
+
+  @Test
+  fun completionSyncIsNotDebouncedAndRunsOncePerSession() {
+    assertFalse(shouldDropSyncForDebounce(elapsedSinceLastSyncMs = 50L, completionSync = true))
+    assertTrue(shouldDropSyncForDebounce(elapsedSinceLastSyncMs = 50L, completionSync = false))
+    assertTrue(shouldStartCompletionSync(alreadyCompletedSessionId = null, sessionId = "0f4f2da9"))
+    assertFalse(shouldStartCompletionSync(alreadyCompletedSessionId = "0f4f2da9", sessionId = "0f4f2da9"))
+    assertTrue(shouldStartCompletionSync(alreadyCompletedSessionId = "0f4f2da9", sessionId = "f7ce40b3"))
+  }
+
+  @Test
+  fun syncCapturedBeforeSessionHandoffIsSuperseded() {
+    assertTrue(isSupersededSync(capturedEpoch = 1, currentEpoch = 2))
+    assertFalse(isSupersededSync(capturedEpoch = 2, currentEpoch = 2))
+  }
+
+  @Test
+  fun podcastEpisodesOfTheSameShowAreDifferentItems() {
+    val episodeA = openBookSession("s1", "show-1", "Ep 1").also { it.episodeId = "ep-1" }
+    val episodeB = openBookSession("s2", "show-1", "Ep 2").also { it.episodeId = "ep-2" }
+    assertTrue(shouldSkipProgressSyncDueToItemMismatch(episodeA, episodeB))
+    assertFalse(shouldSendSavedProgressForCurrentPlayer(episodeA, episodeB))
+  }
+
+  @Test
   fun autoAdvanceRunsCompletionSyncEvenWhenTimerStopped() {
     var finishedCalled = false
     var advanced = false
