@@ -185,6 +185,83 @@ test('a client-only series is inserted after Continue Listening', async () => {
   )
 })
 
+/** Dresden-like series: numeric and fractional sequences, gaps, and a later finished book. */
+function dresdenFixture() {
+  const seriesId = 'series-dresden'
+  const book = (id, sequence, { finished = false, progress = 0 } = {}) => ({
+    id,
+    media: {
+      numTracks: 3,
+      metadata: {
+        series: [{ id: seriesId, name: 'The Dresden Files', sequence }]
+      }
+    },
+    _finished: finished,
+    _progress: progress
+  })
+  const books = [
+    book('df-01', '1', { finished: true }),
+    book('df-02', '2', { finished: true }),
+    book('df-03', '3', { finished: true }),
+    book('df-04', '4', { finished: true }),
+    book('df-05', '5', { finished: true }),
+    book('df-06', '6', { finished: true }),
+    book('df-07', '7', { finished: true }),
+    book('df-07-1', '7.1'),
+    book('df-07-2', '7.2'),
+    book('df-08', '8', { finished: false, progress: 0.22 }),
+    book('df-09', '9'),
+    book('df-10', '10'),
+    book('df-11', '11'),
+    book('df-12', '12'),
+    book('df-13', '13'),
+    book('df-14', '14'),
+    book('df-15', '15'),
+    book('df-16', '16'),
+    book('df-17', '17', { finished: true }),
+    book('df-18', '18')
+  ]
+  const getProgress = (id) => {
+    const b = books.find((x) => x.id === id)
+    return b ? { isFinished: b._finished, progress: b._progress } : null
+  }
+  return { seriesId, books, getProgress }
+}
+
+test('onlyShowLaterBooksInContinueSeries still shows earliest in-progress book (Dresden book 8, not 18)', () => {
+  const { seriesId, books, getProgress } = dresdenFixture()
+  const target = findTargetBookInSeries(books, seriesId, getProgress, { onlyShowLaterBooksInContinueSeries: true })
+  assert.equal(target.id, 'df-08')
+})
+
+test('merge replaces server Twelve Months row with in-progress Proven Guilty when onlyShowLater is on', async () => {
+  const { seriesId, books, getProgress } = dresdenFixture()
+  const serverEntity = {
+    id: 'df-18',
+    media: {
+      numTracks: 3,
+      metadata: { series: [{ id: seriesId, name: 'The Dresden Files', sequence: '18' }] }
+    }
+  }
+  const activity = applySeriesPlay(emptyActivity(), {
+    libraryId: 'lib',
+    seriesIds: [seriesId],
+    libraryItemId: 'df-08',
+    playedAt: 1_700_000_000_000
+  })
+  const merged = await mergeContinueSeriesIntoShelves([{ id: 'continue-series', type: 'book', entities: [serverEntity] }], {
+    libraryId: 'lib',
+    activity,
+    onlyShowLaterBooksInContinueSeries: true,
+    getProgress,
+    fetchSeriesBooks: async () => books,
+    fetchFallbackBook: async () => null
+  })
+  const cs = merged.find((s) => s.id === 'continue-series')
+  assert.equal(cs.entities.length, 1)
+  assert.equal(cs.entities[0].id, 'df-08')
+})
+
 test('offline fallback uses last played book when series fetch is empty', async () => {
   const fallback = seriesBook('b9', '9', false)
   const activity = applySeriesPlay(emptyActivity(), {
