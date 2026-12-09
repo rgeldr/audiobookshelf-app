@@ -62,6 +62,41 @@ function seriesLastUpdateFromBooks(books, seriesId, getProgress) {
   return max
 }
 
+export function logContinueSeriesMergeLine({ libraryId, seriesId, activityItem, fetchN, usedFallback, target }) {
+  const line = `[continue-series] merge lib=${libraryId} series=${seriesId} activityItem=${activityItem || ''} fetchN=${fetchN} usedFallback=${usedFallback} target=${target || 'null'}`
+  console.error(line)
+  return line
+}
+
+/**
+ * @param {object[]|null} books — null = request failed; [] = success with no items
+ */
+export async function pickContinueSeriesTarget(books, ctx) {
+  const {
+    seriesId,
+    lastLibraryItemId,
+    allowOfflineFallback,
+    onlyShowLaterBooksInContinueSeries,
+    getProgress,
+    fetchFallbackBook
+  } = ctx
+
+  if (books === null) {
+    if (allowOfflineFallback && lastLibraryItemId && fetchFallbackBook) {
+      const target = await fetchFallbackBook(lastLibraryItemId)
+      return { target, fetchN: 0, usedFallback: !!target }
+    }
+    return { target: null, fetchN: 0, usedFallback: false }
+  }
+
+  if (books.length > 0) {
+    const target = findTargetBookInSeries(books, seriesId, getProgress, { onlyShowLaterBooksInContinueSeries })
+    return { target, fetchN: books.length, usedFallback: false }
+  }
+
+  return { target: null, fetchN: 0, usedFallback: false }
+}
+
 /**
  * @param {object[]} shelves
  * @param {object} options
@@ -69,6 +104,7 @@ function seriesLastUpdateFromBooks(books, seriesId, getProgress) {
  * @param {object} options.activity — continue series activity state
  * @param {string[]} [options.hiddenSeriesIds]
  * @param {boolean} [options.onlyShowLaterBooksInContinueSeries]
+ * @param {boolean} [options.allowOfflineFallback]
  * @param {(libraryItemId: string) => object|null} options.getProgress
  * @param {(libraryId: string, seriesId: string) => Promise<object[]|null>} options.fetchSeriesBooks
  * @param {(serverLibraryItemId: string) => Promise<object|null>} [options.fetchFallbackBook]
@@ -79,6 +115,7 @@ export async function mergeContinueSeriesIntoShelves(shelves, options) {
     activity,
     hiddenSeriesIds = [],
     onlyShowLaterBooksInContinueSeries = false,
+    allowOfflineFallback = false,
     getProgress,
     fetchSeriesBooks: fetchBooks,
     fetchFallbackBook
@@ -87,6 +124,13 @@ export async function mergeContinueSeriesIntoShelves(shelves, options) {
   const hidden = new Set(hiddenSeriesIds)
   const records = (activity?.byLibrary?.[libraryId] || []).filter((r) => r?.seriesId && !hidden.has(r.seriesId))
   const activityBySeries = new Map(records.map((r) => [r.seriesId, r]))
+
+  const pickCtx = {
+    allowOfflineFallback,
+    onlyShowLaterBooksInContinueSeries,
+    getProgress,
+    fetchFallbackBook
+  }
 
   const nextShelves = shelves.map((s) => ({ ...s, entities: [...(s.entities || [])] }))
   let shelfIdx = nextShelves.findIndex((s) => s.id === 'continue-series')
@@ -112,41 +156,49 @@ export async function mergeContinueSeriesIntoShelves(shelves, options) {
     merged.set(seriesId, { entity, lastPlayedAt: played })
   }
 
-  for (const record of records) {
-    const { seriesId, lastPlayedAt, lastLibraryItemId } = record
-    let books = await fetchBooks(libraryId, seriesId)
-    if (books === null) books = []
+  async function applyTargetForSeries(seriesId, lastLibraryItemId, sortTimeBase) {
+    const books = await fetchBooks(libraryId, seriesId)
+    const { target, fetchN, usedFallback } = await pickContinueSeriesTarget(books, {
+      ...pickCtx,
+      seriesId,
+      lastLibraryItemId
+    })
 
-    let target = null
-    if (books.length) {
-      target = findTargetBookInSeries(books, seriesId, getProgress, { onlyShowLaterBooksInContinueSeries })
-      if (!target) {
-        merged.delete(seriesId)
-        continue
-      }
-    } else if (lastLibraryItemId && fetchFallbackBook) {
-      target = await fetchFallbackBook(lastLibraryItemId)
-    }
+    logContinueSeriesMergeLine({
+      libraryId,
+      seriesId,
+      activityItem: lastLibraryItemId,
+      fetchN,
+      usedFallback,
+      target: target?.id || null
+    })
 
     if (!target) {
       merged.delete(seriesId)
-      continue
+      return
     }
 
     const entity = bookToContinueSeriesEntity(target, seriesId)
     const existing = merged.get(seriesId)
-    const sortTime = Math.max(lastPlayedAt, existing?.lastPlayedAt || 0)
+    const sortTime = Math.max(sortTimeBase, existing?.lastPlayedAt || 0)
+    if (books?.length) {
+      const bump = seriesLastUpdateFromBooks(books, seriesId, getProgress)
+      if (bump > sortTime) {
+        merged.set(seriesId, { entity, lastPlayedAt: bump })
+        return
+      }
+    }
     merged.set(seriesId, { entity, lastPlayedAt: sortTime })
   }
 
-  // Server-only rows without activity: keep but assign progress-based time for ordering
+  for (const record of records) {
+    const { seriesId, lastPlayedAt, lastLibraryItemId } = record
+    await applyTargetForSeries(seriesId, lastLibraryItemId, lastPlayedAt)
+  }
+
   for (const [seriesId, row] of [...merged.entries()]) {
     if (activityBySeries.has(seriesId)) continue
-    const books = await fetchBooks(libraryId, seriesId)
-    if (books?.length) {
-      const bump = seriesLastUpdateFromBooks(books, seriesId, getProgress)
-      if (bump > row.lastPlayedAt) row.lastPlayedAt = bump
-    }
+    await applyTargetForSeries(seriesId, row.entity?.id || null, row.lastPlayedAt || 0)
   }
 
   const entities = [...merged.values()]
