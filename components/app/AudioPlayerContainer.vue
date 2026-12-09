@@ -10,8 +10,12 @@
 
 <script>
 import { AbsAudioPlayer, AbsLogger } from '@/plugins/capacitor'
+import { Capacitor } from '@capacitor/core'
 import { Dialog } from '@capacitor/dialog'
+import { Preferences } from '@capacitor/preferences'
 import CellularPermissionHelpers from '@/mixins/cellularPermissionHelpers'
+import { recordSeriesPlay, seriesIdsFromPlay } from '@/utils/continueSeriesActivity'
+import { fetchSeriesBooks } from '@/utils/fetchSeriesBooks'
 import { playRequestAction, queueAfter, seriesContinueTarget } from '@/utils/playbackQueue'
 
 export default {
@@ -193,6 +197,51 @@ export default {
           this.$toast.error('Failed to play')
         })
     },
+    noteSeriesPlayFromPayload(payload, libraryItemId) {
+      if (payload.episodeId || payload.mediaType === 'podcast') return Promise.resolve()
+      return this.resolveSeriesPlayMetadata(payload, libraryItemId)
+        .then((meta) => {
+          if (!meta?.libraryId || !meta.series?.length) return null
+          const seriesIds = seriesIdsFromPlay({ mediaType: 'book', series: meta.series })
+          if (Capacitor.getPlatform() === 'android') {
+            return AbsAudioPlayer.recordContinueSeries({
+              libraryId: meta.libraryId,
+              libraryItemId: String(meta.libraryItemId || '').replace(/^local_/, ''),
+              seriesIds
+            })
+          }
+          return recordSeriesPlay(Preferences, {
+            libraryId: meta.libraryId,
+            libraryItemId: meta.libraryItemId,
+            mediaType: 'book',
+            series: meta.series
+          })
+        })
+        .catch((error) => {
+          console.error('[continue-series] Failed to record series play', error)
+        })
+    },
+    async resolveSeriesPlayMetadata(payload, libraryItemId) {
+      const itemId = payload.serverLibraryItemId || libraryItemId
+      let libraryId = payload.libraryId || payload.seriesLibraryId || this.$store.state.libraries.currentLibraryId
+      let series = payload.series
+      if (Array.isArray(series) && series.length) {
+        return { libraryId, libraryItemId: itemId, series }
+      }
+      const serverId = String(itemId || '').replace(/^local_/, '')
+      if (!serverId) return null
+      if (String(libraryItemId).startsWith('local')) {
+        const local = await this.$db.getLocalLibraryItem(libraryItemId)
+        series = local?.media?.metadata?.series
+        libraryId = libraryId || local?.libraryId
+      } else {
+        const item = await this.$nativeHttp.get(`/api/items/${serverId}?minified=1`).catch(() => null)
+        series = item?.media?.metadata?.series
+        libraryId = libraryId || item?.libraryId
+      }
+      if (!Array.isArray(series) || !series.length) return null
+      return { libraryId, libraryItemId: itemId, series }
+    },
     async playLibraryItem(payload) {
       await AbsLogger.info({ tag: 'AudioPlayerContainer', message: `playLibraryItem: Received play request for library item ${payload.libraryItemId} ${payload.episodeId ? `episode ${payload.episodeId}` : ''}` })
       const libraryItemId = payload.libraryItemId
@@ -224,6 +273,8 @@ export default {
           return
         }
       }
+
+      this.noteSeriesPlayFromPayload(payload, libraryItemId)
 
       let queue = Array.isArray(payload.queue) ? payload.queue : null
       let seriesId = payload.seriesId || null
@@ -307,28 +358,8 @@ export default {
         })
     },
     async buildSeriesQueue(seriesId, libraryId, startedId) {
-      const books = []
-      const seenIds = new Set()
-      let page = 0
-      let total = null
-      while (total === null || books.length < total) {
-        const url = `/api/libraries/${libraryId}/items?filter=series.${this.$encode(seriesId)}&sort=sequence&desc=0&minified=1&limit=100&page=${page}`
-        page += 1
-        const payload = await this.$nativeHttp.get(url).catch((error) => {
-          console.error('Failed to load series queue', error)
-          return null
-        })
-        if (!payload || !Array.isArray(payload.results)) return []
-        if (total === null) total = typeof payload.total === 'number' ? payload.total : payload.results.length
-        let added = 0
-        payload.results.forEach((book) => {
-          if (!book || seenIds.has(book.id)) return
-          seenIds.add(book.id)
-          books.push(book)
-          added += 1
-        })
-        if (!added) break
-      }
+      const books = await fetchSeriesBooks((url) => this.$nativeHttp.get(url), (id) => this.$encode(id), libraryId, seriesId)
+      if (!books) return []
 
       const items = []
       for (const book of books) {

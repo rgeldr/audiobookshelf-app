@@ -51,7 +51,8 @@ class PlaybackSession(
         var localEpisodeId: String?,
         var serverConnectionConfigId: String?,
         var serverAddress: String?,
-        var mediaPlayer: String?
+        var mediaPlayer: String?,
+        var libraryId: String? = null
 ) {
 
   @get:JsonIgnore
@@ -422,7 +423,8 @@ class PlaybackSession(
             localEpisodeId,
             serverConnectionConfigId,
             serverAddress,
-            mediaPlayer
+            mediaPlayer,
+            libraryId
     )
   }
 

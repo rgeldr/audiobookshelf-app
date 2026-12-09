@@ -519,6 +519,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
     val previousMediaItemId = currentPlaybackSession?.mediaItemId
     currentPlaybackSession = playbackSession
+    ContinueSeriesActivity.recordFromPlaybackSession(ctx, playbackSession)
     when (
             pauseClockOnPrepare(
                     previousMediaItemId,

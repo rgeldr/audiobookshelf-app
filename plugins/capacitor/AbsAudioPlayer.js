@@ -89,6 +89,10 @@ class AbsAudioPlayerWeb extends WebPlugin {
     return false
   }
 
+  async recordContinueSeries() {
+    return false
+  }
+
   // PluginMethod
   async playPause() {
     if (!this.player) return
