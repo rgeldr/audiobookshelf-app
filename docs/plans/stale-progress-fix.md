@@ -1,18 +1,64 @@
-# Plan: Stale book progress on Android (library shows ~1%)
+# Plan: Stale book progress on Android (home + series shelves show ~1%)
 
 **Status:** Plan only — no implementation in this PR. Implementation waits for Jason’s go-ahead.
 
 **Repo:** `rgeldr/audiobookshelf-app` (fork of `advplyr/audiobookshelf-app`). **Scope:** Android-first (REDMAGIC 12 Pro; home widget, Android Auto, lock screen, mostly downloaded mp3/m4b at 1.25×, self-hosted server).
 
-**Problem:** The phone app is not updating book progress. The last four books Jason listened to (~one week) still show about **1%** on the app even though he has listened much further.
+**Problem:** The phone app is not updating book progress. The last four books Jason listened to (~one week) still show about **1%** even though he has listened much further.
 
-**Open confirmation (needed from Jason):**
+**Owner-confirmed (where it looks wrong):**
+
+- **Home page** — progress bars on horizontal shelves (e.g. Continue Listening, Recently Added, Continue Series entities, etc.).
+- **Series page** — per-book progress bars on series book cards (`/bookshelf/series/:id`).
+
+Both use the **same card components and the same getter** (§1.0). The Continue Series **overlay does not fix** card progress display (§1.0.3).
+
+**Still unconfirmed:**
 
 | Question | Why it matters |
 | --- | --- |
 | Does the **server web UI** show correct progress for the same titles? | Separates **(a) sync not reaching server** vs **(b) server correct but app UI stale**. |
-| Where exactly is ~1% visible? (library grid, home **Continue Listening**, item detail %, series bar, widget only?) | Different surfaces read different stores (see §1). |
 | When reopening a title, does **playback resume** near the real position or snap back to ~1%? | Separates **display-only** from **position not being saved** locally. |
+| Is the main **library** grid/list also ~1%? (Not confirmed yet.) | Same cards as series if so; if library looks correct, narrowing would be surprising and worth re-checking. |
+
+---
+
+## 1.0 Confirmed UI paths — home shelves and series page (same progress read)
+
+### 1.0.1 Home (`pages/bookshelf/index.vue`)
+
+| Step | Code | Progress on card |
+| --- | --- | --- |
+| Fetch | `GET /api/libraries/:id/personalized` | Server computes shelf **membership** only; entities are minified library items **without** embedded user progress bars. |
+| Render | `<bookshelf-shelf :entities="...">` → `components/bookshelf/Shelf.vue` | Each entity → `<cards-lazy-book-card :book-mount="entity">`. |
+| Continue Series fork | `applyContinueSeriesShelfMerge()` → `mergeContinueSeriesIntoShelves()` | Uses `mergedMediaProgress()` only as **`getProgress` callback** to pick/sort shelf **rows** — not passed into cards. |
+| Download hint | `entity.localLibraryItem` attached when a download exists | Used for play/download UI (`LazyBookCard.setLocalLibraryItem`) — **not** for `userProgress` computed. |
+
+### 1.0.2 Series books (`pages/bookshelf/series/_id.vue`)
+
+| Step | Code | Progress on card |
+| --- | --- | --- |
+| Shell | `<bookshelf-lazy-bookshelf page="series-books" :series-id="...">` | `components/bookshelf/LazyBookshelf.vue` + `mixins/bookshelfCardsHelpers.js`. |
+| Card | `mountEntityCard` → `LazyBookCard` (grid) or `LazyListBookCard` (list view) | Same as home shelves. |
+
+### 1.0.3 Single getter on cards (why home and series match)
+
+`LazyBookCard` (`components/cards/LazyBookCard.vue`):
+
+- `isLocal` is **`!!libraryItem.isLocal`** only (offline **local bookshelf** items). Server API entities on home/series are **not** `isLocal`, even when `bookMount.localLibraryItem` is set.
+- `userProgress` → `user/getUserMediaProgress(libraryItemId)` for all server-backed cards.
+
+`LazyListBookCard` (`components/cards/LazyListBookCard.vue`):
+
+```224:226:components/cards/LazyListBookCard.vue
+    userProgress() {
+      return this.store.getters['user/getUserMediaProgress'](this.libraryItemId)
+    },
+```
+
+**Continue Series overlay:** `mergedMediaProgress` in `pages/bookshelf/index.vue` (~127–146) is **only** invoked as `getProgress` inside `mergeContinueSeriesIntoShelves`. **`LazyBookCard` never calls it**, so Continue Series shelf books still show stale **`user.mediaProgress`** bars like every other home shelf.
+
+**Conclusion:** Jason seeing ~1% on **both** home shelves and series page is **expected** under root cause §3.1 (Vue reads `user.mediaProgress` only; native updates `globals.localMediaProgress`). It does **not** implicate a Continue Series–specific display bug.
 
 ---
 
@@ -97,9 +143,10 @@ So **audio progress ahead of server is not flushed on app open**; recovery depen
 
 | Surface | Progress source |
 | --- | --- |
-| Library grid / list (`LazyBookCard`) | Server `user.mediaProgress` unless `isLocal` bookshelf |
-| Home personalized shelves | Same card components → server progress |
-| Continue Series (fork) | `mergedMediaProgress` (server + local by `lastUpdate`) |
+| **Home shelves** (confirmed stale) | `LazyBookCard` / `LazyListBookCard` → **`user/getUserMediaProgress`** |
+| **Series page cards** (confirmed stale) | Same components & getter as home |
+| Main library grid/list (if used) | Same — not a separate code path |
+| Continue Series **shelf merge** (fork) | `mergedMediaProgress` for **which book** appears — **not** card bars |
 | Item detail % | Server **or** local by route, **not merged** |
 | Player position | Native session + local/server fetch on play |
 
@@ -124,13 +171,13 @@ So **audio progress ahead of server is not flushed on app open**; recovery depen
 
 ## 3. Most likely root causes (ranked)
 
-### 3.1 Display: server getter only for downloaded listening — **confidence: high**
+### 3.1 Display: server getter only for downloaded listening — **confidence: very high**
 
-**Evidence:** `LazyBookCard.userProgress` uses `getUserMediaProgress` for all server library items; native updates `globals.localMediaProgress` only (`AudioPlayerContainer.vue` ~388–390). `mergedMediaProgress` exists only for Continue Series.
+**Evidence:** Jason sees stale bars on **home shelves and series page**; both route through `LazyBookCard` / `LazyListBookCard` → **`user/getUserMediaProgress`** (§1.0). `isLocal` is false for server library entities even with downloads attached. Native playback updates **`globals.localMediaProgress` only** (`AudioPlayerContainer.vue` ~388–390). **`mergedMediaProgress` does not feed card UI** — only Continue Series shelf assembly.
 
-**Symptoms:** Player resumes correctly (local Realm advanced); library/home/item % frozen near last server value (~1% after brief initial sync). Server **may** be correct if HTTP/socket updated `user.mediaProgress` but UI path ignores local; **may** be wrong if sync failed.
+**Symptoms:** ~1% on home + series bars; player may still resume correctly if Realm/local session is ahead. Server **may** be correct if HTTP/socket updated `user.mediaProgress` but cards never read local; **may** be wrong if sync failed.
 
-**Covers:** Scenario **(b)** definitely; **(a)** if sync also failed.
+**Covers:** Scenario **(b)** definitely; **(a)** if sync also failed. **Not** explained by Continue Series overlay alone.
 
 ### 3.2 Sync: audio local-ahead never pushed on connect + aggressive `shouldSendProgress` — **confidence: medium–high**
 
@@ -271,8 +318,8 @@ Existing `ProgressSyncTest.kt` must keep passing; extend, do not break “newer 
 ## 9. Questions for Jason
 
 1. On the **server web UI**, are the four titles still ~1% or at the real position?
-2. Which **screens** show the wrong percent (library, home Continue Listening, item page)?
-3. When you **reopen** a book from the library, does audio resume where you expect, or near the start?
+2. When you **reopen** a book (from home or series), does audio resume where you expect, or near the start?
+3. Does the main **library** tab show the same ~1% on those books, or only home + series?
 4. Do you usually start from the **home widget** / lock screen, or from inside the app?
 5. Any **progress sync** toast or error icon on the player cover in the last week?
 
