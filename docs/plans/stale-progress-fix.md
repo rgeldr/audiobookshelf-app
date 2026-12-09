@@ -13,13 +13,19 @@
 
 Both use the **same card components and the same getter** (§1.0). The Continue Series **overlay does not fix** card progress display (§1.0.3).
 
+**Owner-confirmed (server):**
+
+The **server web UI** shows the same wrong progress. Example: *Dresden Files 07.2 - I Was a Teenage Bigfoot* (56 min, single mp3) — **Your Progress: 1%**, **56 min remaining**, **Started 2026-12-09** (today), despite listening well past the opening.
+
+**Interpretation:** The phone is **creating or touching** a server `mediaProgress` row (hence “Started” today) but **later position updates are not applied** on the server (or only an early ~0–1% position is ever sent). Home/series bars read that same server snapshot via `user/getUserMediaProgress` (§1.0).
+
 **Still unconfirmed:**
 
 | Question | Why it matters |
 | --- | --- |
-| Does the **server web UI** show correct progress for the same titles? | Separates **(a) sync not reaching server** vs **(b) server correct but app UI stale**. |
-| When reopening a title, does **playback resume** near the real position or snap back to ~1%? | Separates **display-only** from **position not being saved** locally. |
-| Is the main **library** grid/list also ~1%? (Not confirmed yet.) | Same cards as series if so; if library looks correct, narrowing would be surprising and worth re-checking. |
+| When reopening a title, does **playback resume** near the real position or snap back to ~1%? | Local Realm/bookmark ahead vs server/server-pull on resume. |
+| Play starts with **`local_` id** or **server library item id** for downloaded books? | Chooses `/api/session/local` vs `/api/session/:id/sync` path (§1.2). |
+| Main **library** grid — same ~1%? | Expected yes (same cards). |
 
 ---
 
@@ -96,9 +102,60 @@ For Jason’s typical path (**server library item + downloaded file + `PLAYMETHO
 
 **Item detail** (`pages/item/_id/index.vue`) uses the same split: server route → `serverItemProgress` only.
 
-**Implication:** Scenario **(b)** — server and/or local Realm correct, UI stuck on stale server snapshot — is **architecturally likely** for downloaded listening without requiring a sync bug.
+**Implication:** With **server also wrong**, the primary failure is **sync to the server** (§3). Stale card UI (§3.5) is a consequence of the same server snapshot, not a separate root cause.
 
-### 1.2 Native Android: save and sync
+### 1.2 Phone → server sync paths (focus)
+
+```mermaid
+flowchart TD
+  play[User plays] --> route{libraryItemId}
+  route -->|local_*| localSess[LocalLibraryItem.getPlaybackSession\nnew UUID, startedAt=now]
+  route -->|server id| openSess[POST /api/items/:id/play\nopen PlaybackSession]
+  localSess --> prepare[preparePlayer + seek]
+  openSess --> prepare
+  prepare --> timer[MediaProgressSyncer 15s timer\nwhile ExoPlayer.isPlaying]
+  timer --> localSync{session.isLocal?}
+  localSync -->|yes| L["POST /api/session/local\ncreatePartialPlaybackSession"]
+  localSync -->|no| O["POST /api/session/:id/sync"]
+  O -->|404 PR8| fallback[sendSavedProgress\nGET /api/me/progress then maybe POST /api/session/local]
+  fallback --> gate{shouldSendProgress}
+  timer --> realm[Realm LocalMediaProgress +\nonLocalMediaProgressUpdate]
+  appOpen[App open / reconnect] --> flush["syncLocalSessionsWithServer\nsyncLocalMediaProgressForUser + POST /api/session/local-all"]
+```
+
+| Endpoint | When | Payload highlights |
+| --- | --- | --- |
+| `POST /api/session/{id}/sync` | Streaming / server-open session | `MediaProgressSyncData`: `currentTime`, `duration`, `timeListened` |
+| `POST /api/session/local` | `playMethod == LOCAL` with linked `libraryItemId` + matching `serverConnectionConfigId` | Partial session incl. **`startedAt`**, `updatedAt`, `currentTime` |
+| `POST /api/session/local-all` | App connect; unsynced `PlaybackSession` rows in Realm | Batch from `AbsDatabase.syncLocalSessionsWithServer` |
+| `PATCH /api/me/progress/{id}` | Ebook only today in `syncLocalMediaProgressForUser` when local newer | Not used for audiobook catch-up |
+
+**Offline queue:** Failed server sync sets `pendingServerSync`; `onNetworkRestored()` retries (`MediaProgressSyncer.kt`). Persisted `PlaybackSession` rows flush via `local-all` on connect (`layouts/default.vue`).
+
+**Token refresh (PR #11):** `ApiHandler.makeRequest` refreshes on **401** and retries; sync failures do not stop playback. Transient refresh failure → repeated sync errors in AbsLogger.
+
+**`stop(false)` (no sync):** Stream reopen, transcode fallback, and some session swaps call `mediaProgressSyncer.stop(false)` (`PlayerNotificationService.kt` ~703, ~788, ~1032) — **no final server push** on that transition; relies on prior 15s ticks.
+
+### 1.2.1 “Started today” vs listened earlier — new session each play?
+
+**Local playback** — every `LocalLibraryItem.getPlaybackSession()` (`LocalLibraryItem.kt` ~107–131):
+
+- New random `sessionId` each prepare.
+- **`startedAt = System.currentTimeMillis()`** every time (not copied from existing `LocalMediaProgress.startedAt`).
+- **`updatedAt = 0`** until first `syncData()` in `MediaProgressSyncer`.
+- `currentTime` seeded from Realm local progress (or 0).
+
+That payload is what `sendLocalProgressSync` sends (`ApiHandler.createPartialPlaybackSession`). If the server **updates `mediaProgress.startedAt`** when it accepts a local session with a fresh `startedAt`, the web UI can show **Started today** even for a book first listened to days ago — especially if **only one early sync** (~30–40 s ≈ **1% of 56 min**) ever succeeds.
+
+**Server / stream playback** — each `prepareLibraryItem` with a server id calls `POST /api/items/.../play` (`AbsAudioPlayer.kt` ~289+) → **new open session**. Widget cold resume does this again in `openServerSession()` (`PlayerNotificationService.kt` ~1557–1594).
+
+**Continue Series on `preparePlayer`** (`PlayerNotificationService.kt` ~522): `ContinueSeriesActivity.recordFromPlaybackSession` only writes **Preferences** (`continueSeriesActivity`); it does **not** sync progress. It needs `libraryItemId` (+ series metadata on `localLibraryItem` or `libraryItem` when present). **Not a direct cause** of stuck %.
+
+**Rewind-on-resume** (`PlayerListener.kt`): runs before `mediaProgressSyncer.play()`; may seek backward but does not disable the timer. **Prepare seek** (`preparePlayer` ~628): `seekTo(playbackSession.currentTimeMs)` before `prepare()` — first `isPlaying` tick should see real position unless `currentTime` on session is wrong.
+
+**Native session with `libraryItem == null`:** Normal for **local** play (`getPlaybackSession` passes `libraryItem = null`, `localLibraryItem = this`). Sync still uses `libraryItemId` on the local item **if set**. If `libraryItemId` or `serverConnectionConfigId` is null → log *"Not sending local progress to server"* and **no** `/api/session/local`.
+
+### 1.3 Native Android: save and sync (detail)
 
 `MediaProgressSyncer` (`android/.../media/MediaProgressSyncer.kt`):
 
@@ -121,7 +178,7 @@ fun shouldSendProgress(lastSuccessfulSyncAt: Long, serverUpdatedAt: Long?): Bool
 
 **Risk:** If server `lastUpdate` is newer than `lastSuccessfulSyncAt` but **`currentTime` is still behind** device position (clock skew, partial writes, or another client bumping metadata), `sendSavedProgress` **skips** upload and clears `pendingServerSync` (`MediaProgressSyncer.kt` ~358–362). Playback continues; **server and Vue store can remain at ~1%**.
 
-### 1.3 Startup reconciliation (`syncLocalSessions`)
+### 1.4 Startup reconciliation (`syncLocalSessions`)
 
 `layouts/default.vue` → `$db.syncLocalSessionsWithServer` → native `AbsDatabase.syncLocalSessionsWithServer`:
 
@@ -135,11 +192,11 @@ fun shouldSendProgress(lastSuccessfulSyncAt: Long, serverUpdatedAt: Long?): Bool
 
 So **audio progress ahead of server is not flushed on app open**; recovery depends on in-play `sendLocalProgressSync` or saved playback sessions.
 
-### 1.4 Socket updates
+### 1.5 Socket updates
 
 `plugins/server.js` listens for `user_item_progress_updated` → `user/updateUserMediaProgress`. If the socket is disconnected or `auth_failed` while HTTP sync succeeds, **`user.mediaProgress` in Vue can lag** until next full user fetch — library cards stay stale even when the server is correct.
 
-### 1.5 What the UI reads (summary)
+### 1.6 What the UI reads (summary)
 
 | Surface | Progress source |
 | --- | --- |
@@ -169,90 +226,92 @@ So **audio progress ahead of server is not flushed on app open**; recovery depen
 
 ---
 
-## 3. Most likely root causes (ranked)
+## 3. Most likely root causes (ranked) — server wrong = sync path
 
-### 3.1 Display: server getter only for downloaded listening — **confidence: very high**
+**Working hypothesis:** One or a few **early** syncs succeed (~30–60 s → ~1% on a 56 min book), updating server `lastUpdate` / **Started** to today; **subsequent syncs fail or are skipped**, so server and app UI freeze at that snapshot.
 
-**Evidence:** Jason sees stale bars on **home shelves and series page**; both route through `LazyBookCard` / `LazyListBookCard` → **`user/getUserMediaProgress`** (§1.0). `isLocal` is false for server library entities even with downloads attached. Native playback updates **`globals.localMediaProgress` only** (`AudioPlayerContainer.vue` ~388–390). **`mergedMediaProgress` does not feed card UI** — only Continue Series shelf assembly.
+| Dresden example | Rough math |
+| --- | --- |
+| 56 min duration | 3360 s total |
+| 1% progress | ~34 s `currentTime` |
+| 15 s sync interval | Consistent with **first or second** timer tick succeeding, then silence |
 
-**Symptoms:** ~1% on home + series bars; player may still resume correctly if Realm/local session is ahead. Server **may** be correct if HTTP/socket updated `user.mediaProgress` but cards never read local; **may** be wrong if sync failed.
+### 3.1 Subsequent syncs blocked or skipped after first success — **confidence: high**
 
-**Covers:** Scenario **(b)** definitely; **(a)** if sync also failed. **Not** explained by Continue Series overlay alone.
+**Mechanisms to verify in logs:**
 
-### 3.2 Sync: audio local-ahead never pushed on connect + aggressive `shouldSendProgress` — **confidence: medium–high**
+1. **`shouldSendProgress` + open-session 404 fallback** (`MediaProgressSyncer.sendSavedProgress`): After first open-session sync, server `lastUpdate` is **today**. If open session later 404s, fallback compares timestamps only. If server `lastUpdate > lastSuccessfulSyncAt` but **`currentTime` is still ~34 s** while device is at 45 min, upload is **skipped** and `pendingServerSync` cleared (~358–362). Intended for multi-device; **false positive** when server progress is stale but freshly timestamped.
 
-**Evidence:** `syncLocalMediaProgressForUser` “local newer” branch only patches ebooks (~902–912); audiobooks fall through to `numLocalMediaProgressUptToDate` with **no** `PATCH`/`/api/session/local`. Fork `sendSavedProgress` can refuse upload when `server.lastUpdate > lastSuccessfulSyncAt` regardless of `currentTime` gap.
+2. **`lastSuccessfulSyncAt` bootstrapped to `playbackSession.updatedAt`**: New local sessions start with **`updatedAt = 0`** (`LocalLibraryItem.getPlaybackSession`). On `start()`, `lastSuccessfulSyncAt = playbackSession.updatedAt` (~72–83). Until first `noteSyncSuccess`, interaction with `shouldSendProgress(0, serverLastUpdate)` → **false** (server time always > 0) → **blocks fallback** while on `SyncChannel.LocalSession`.
 
-**Symptoms:** Week of listening with failed or intermittent `sendLocalProgressSync` / open-session sync → server stuck ~1%; app shows ~1% everywhere; **local Realm may still be ahead** until server-overwrite if server `lastUpdate` wins on connect.
+3. **In-play sync failures (401/5xx/network)** after first success: PR #8 keeps playing; errors logged under `MediaProgressSyncer` / `ApiHandler`; user may not notice (toast rate-limited 5 min).
 
-**Covers:** Scenario **(a)** primary; worsens **(b)**.
+4. **`isConnectedToSameServer` / missing `libraryItemId`**: Local path skips `sendLocalProgressSync` entirely (~286–300). Would imply **zero** server updates — less consistent with “Started today at 1%” unless stream path fired once.
 
-### 3.3 Server overwrites local on connect with stale-but-newer `lastUpdate` — **confidence: medium**
+### 3.2 Audio progress not flushed on app open — **confidence: high** (recovery gap)
 
-**Evidence:** `syncLocalMediaProgressForUser` when `mediaProgress.lastUpdate > localMediaProgress.lastUpdate` calls `localMediaProgress.updateFromServerMediaProgress` (~876–900). If server record was touched at ~1% with a recent timestamp, **local advances get wiped** on app open.
+`syncLocalMediaProgressForUser` does **not** `PATCH` audiobook progress when local Realm is ahead of server (only ebooks, ~902–912). `local-all` only sends **saved `PlaybackSession` rows** — removed after successful in-play sync (`noteSyncSuccess` ~384). If in-play sync stalled, **opening the app does not push** local listening from `LocalMediaProgress`.
 
-**Symptoms:** Resume jumps backward after restart; matches **if** Jason sees wrong play position after cold start (ask in confirmation).
+### 3.3 New session metadata every play (“Started today”) — **confidence: medium–high** (explains date, not stuck % alone)
 
-### 3.4 Session linkage gaps (widget / native-only start) — **confidence: medium** for widget-heavy use
+Each local prepare generates new `startedAt` (§1.2.1). Server may display **Started 2026-12-09** from the **first successful** `/api/session/local` today even if the user listened earlier in the week **without successful server sync**. Each **widget / cold `openServerSession`** also calls `playLibraryItem` again (new server session).
 
-**Evidence:** `sendLocalProgressSync` requires non-empty `libraryItemId` and matching `serverConnectionConfigId`. Widget resume paths (`PauseResume.kt`, `PlayerNotificationService.kt`) can play from bookmark when `libraryItem` is null for downloads.
+**Not the same as “reset progress to 0 on every play”** for local **playback position** (Realm `currentTime` is loaded unless finished) — but **can reset server-facing `startedAt`** and contribute to confusing metadata.
 
-**Symptoms:** Local save works; server never receives updates; UI shows server ~1%.
+### 3.4 Widget / stream session churn + `stop(false)` — **confidence: medium**
 
-### 3.5 Socket / Vue store not refreshed after successful HTTP sync — **confidence: medium** if web UI is correct
+- `openServerSession`: new `playLibraryItem` per cold resume; `positionToResume` may prefer **server** position if `progress.lastUpdate > bookmark.savedAt` (`PauseResume.kt` ~352–359) — can **start** at server 1% even when bookmark is ahead.
+- `reopenPlayback` / transcode: `stop(false)` → no final sync on transition.
+- User may play **server id** (stream) while download exists (`AudioPlayerContainer` only uses `local_` when payload says so) → open-session sync path, session expiry → 404 → fallback chain in §3.1.
 
-**Evidence:** Successful sync updates server; Vue needs `user_item_progress_updated` or manual merge. Socket auth failures do not block native sync.
+### 3.5 Display reads server progress only — **confidence: certain** (symptom, not cause)
 
-**Symptoms:** Server web UI correct; app cards wrong until re-login or pull-to-refresh user.
+Home + series cards use `user/getUserMediaProgress` (§1.0). With server wrong, bars **must** show ~1%. Fixing sync + store refresh fixes UI without a separate card bug.
 
-### 3.6 Continue Series / rewind — **confidence: low**
+### 3.6 Continue Series / rewind-on-resume — **confidence: low**
 
-No code path writes progress; rewind only adjusts seek on resume.
+No progress writes. Rewind affects seek at resume only.
 
 ---
 
 ## 4. Minimal fix plan (implementation PR)
 
-**Assumption unless Jason says otherwise:** Downloaded playback from the **server library** (not the separate local-only bookshelf) is the main path.
+**Primary goal:** Reliable **phone → server** position updates during and after playback. **Secondary:** UI reads merged progress so brief server lag does not show ~1% while local is ahead.
 
-### 4.1 Centralize merged progress for UI (addresses 3.1, 3.5 display leg)
+### 4.1 Fix `shouldSendProgress` / fallback gating (addresses §3.1) — **P0**
 
-1. Add getter `user/getMergedMediaProgress(libraryItemId, episodeId?)` in `store/user.js` (or `store/globals.js`) — same logic as `mergedMediaProgress` in `pages/bookshelf/index.vue` (~127–146): compare `lastUpdate`, prefer higher `currentTime` when timestamps tie-break.
-2. Use it in `LazyBookCard.vue`, `LazyListBookCard.vue`, `pages/item/_id/index.vue`, `pages/item/_id/_episode/index.vue`, and other `getUserMediaProgress` call sites that represent **server** items with possible downloads.
-3. On `onLocalMediaProgressUpdate`, if `local.libraryItemId` is set, **also** update `user.mediaProgress` when local is newer (mirror socket handler in `layouts/default.vue` ~292–309) so cards react without waiting for socket.
+- Compare **`currentTime`** (and `pendingMark`) against server `getMediaProgress` result, not timestamps alone.
+- Initialize `lastSuccessfulSyncAt` from **local progress `lastUpdate`** or last known good sync, not `playbackSession.updatedAt == 0`.
+- When skipping upload, do **not** clear `pendingServerSync` if device position is ahead of server.
 
-**Success criteria:** With only local Realm advanced (mock store), library card % matches local; with server ahead on socket event, server wins.
+**Tests:** Extend `ProgressSyncTest.kt` with Dresden-like case (server 34 s, device 1800 s, server `lastUpdate` newer).
 
-### 4.2 Push audio when local is ahead on connect (addresses 3.2)
+### 4.2 Push audiobook local progress on connect (addresses §3.2) — **P0**
 
-In `ApiHandler.syncLocalMediaProgressForUser`, add branch parallel to ebook patch when:
+Mirror ebook branch in `syncLocalMediaProgressForUser`: when local `currentTime` / `lastUpdate` ahead → `PATCH /api/me/progress/{id}` or synthetic `sendLocalProgressSync`.
 
-`localMediaProgress.lastUpdate > mediaProgress.lastUpdate` **and** `localMediaProgress.currentTime > mediaProgress.currentTime` (or `progress` greater),
+Optionally: after patch, emit progress to WebView / socket-shaped commit.
 
-→ `PATCH /api/me/progress/{libraryItemId}` with `currentTime`, `progress`, `isFinished`, `lastUpdate` **or** `sendLocalProgressSync` from a minimal `PlaybackSession` built from `LocalMediaProgress`.
+**Tests:** New Kotlin unit/integration test for audio local-ahead.
 
-Emit / notify WebView to refresh that progress entry.
+### 4.3 Preserve `startedAt` on local session sync (addresses §3.3) — **P1**
 
-**Success criteria:** Unit test with fake user + local list: server at 1%, local at 40% → PATCH invoked once.
+When building local `PlaybackSession` for sync, set `startedAt` from existing `LocalMediaProgress.startedAt` (or server progress) instead of **always** `dateNow`, unless discarding progress.
 
-### 4.3 Tighten `shouldSendProgress` for local-session fallback (addresses 3.2)
+Reduces “Started today” on every play when server already has history.
 
-Extend `shouldSendProgress` (or wrap in `MediaProgressSyncer.sendSavedProgress`) to compare **positions**, not only timestamps:
+### 4.4 Instrumentation + hardening (addresses §3.1, §3.4) — **P1**
 
-- If `pendingMark.currentTime` (or session `currentTime`) **>** server `currentTime` by more than a small epsilon (e.g. 30s), **allow** send even when `server.lastUpdate > lastSuccessfulSyncAt`.
-- Keep timestamp guard when server is ahead in **both** time and position (true other-device update).
+- Log sync channel, `currentTime`, server `lastUpdate` on each skip (`sendSavedProgress`, local “not sending”).
+- On `noteSyncSuccess`, optionally `GET /api/me/progress` verify server `currentTime` moved (debug build).
+- Prefer **`local_{id}`** prepare when download exists and user plays from server library (product decision) **or** ensure stream path sync cannot stall after 404.
+- Avoid `stop(false)` before a final sync when `currentTime` > server (narrow change).
 
-**Success criteria:** Kotlin test: server `lastUpdate=200`, `currentTime=60` (1% of 6000s book), device `currentTime=1800`, `lastSuccessfulSyncAt=100` → **should send** = true.
+### 4.5 UI: merged progress getter (addresses §3.5) — **P2**
 
-### 4.4 After successful native sync, update Vue user store (addresses 3.5)
+`getMergedMediaProgress` on cards + update `user.mediaProgress` on `onLocalMediaProgressUpdate` when local is newer — **after** sync fixes, prevents transient UI lag.
 
-On `noteSyncSuccess` path, optionally emit Capacitor event with library item id + currentTime so JS runs `user/updateUserMediaProgress` (or refetch `GET /api/me/progress/{id}`). Avoid waiting for socket.
-
-**Success criteria:** Integration test or plugin test: mock successful `sendLocalProgressSync` → JS store progress increases.
-
-### 4.5 Optional hardening (only if logs implicate widget path)
-
-When creating/resuming sessions from widget bookmark, ensure `libraryItemId` and `serverConnectionConfigId` are set on `PlaybackSession` for downloaded items (`LocalLibraryItem.libraryItemId`).
+### 4.6 Continue Series / rewind — **no change** unless logs show play without `mediaProgressSyncer.play()` (e.g. `ResumePauseClock.applyingRewind` early-return race — add test if reproduced).
 
 ---
 
@@ -273,12 +332,11 @@ Existing `ProgressSyncTest.kt` must keep passing; extend, do not break “newer 
 
 | Situation | After fix ships |
 | --- | --- |
-| **Local Realm ahead, server behind** | Open app online → `syncLocalMediaProgressForUser` (§4.2) pushes; or play-pause 15s to trigger `sendLocalProgressSync`; merged UI (§4.1) shows correctly immediately from local. |
-| **Server correct, Vue stale only** | §4.1 + §4.4 fix display without re-listening. Pull user or restart app may suffice today. |
-| **Server and local both wrong** | Manual seek / server web UI / discard progress. Fix does not reconstruct lost listening history. |
-| **Stuck pending sessions in Realm** | `syncLocalSessions` on connect already sends saved `PlaybackSession` rows; verify logs for `sendSyncLocalSessions` `progressSynced=true`. |
+| **Local Realm ahead of server (likely for week of listening)** | §4.2 push on app open; or play 30s online after fix. Jason should **not** need to re-listen entire books if Realm retained position. |
+| **Server and local both at ~1%** | No automatic recovery of lost time; manual seek or discard progress on server. |
+| **Wrong “Started” date only** | §4.3 metadata fix going forward; optional one-time server/admin correction for display. |
 
-**Will ~1% fix itself without a code change?** Unlikely if sync has been failing or UI never reads local; a one-time **online app open** after §4.2 may push local ahead; **without** §4.1, cards can still lie even after server is fixed until socket or re-login.
+**Without a code change:** Server will **not** catch up from device — connect-time flush does not PATCH audio today (§3.2).
 
 ---
 
@@ -317,11 +375,10 @@ Existing `ProgressSyncTest.kt` must keep passing; extend, do not break “newer 
 
 ## 9. Questions for Jason
 
-1. On the **server web UI**, are the four titles still ~1% or at the real position?
-2. When you **reopen** a book (from home or series), does audio resume where you expect, or near the start?
-3. Does the main **library** tab show the same ~1% on those books, or only home + series?
-4. Do you usually start from the **home widget** / lock screen, or from inside the app?
-5. Any **progress sync** toast or error icon on the player cover in the last week?
+1. When you **reopen** Dresden 07.2, does playback resume near the real position or ~34 s / start?
+2. For downloaded books, do you tap play in-app (item page / shelf) or mainly **widget / lock screen**?
+3. Can you export **AbsLogger** logs from a short play session (play 2 min, pause, exit) and grep `MediaProgressSyncer` / `sendSavedProgress` / `leaving it in place`?
+4. On the affected titles, did you ever see the **sync error** icon on the player cover?
 
 ---
 
