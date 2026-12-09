@@ -518,6 +518,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     }
 
     val previousMediaItemId = currentPlaybackSession?.mediaItemId
+    mediaProgressSyncer.prepareForPlayerSessionChange(playbackSession)
     currentPlaybackSession = playbackSession
     ContinueSeriesActivity.recordFromPlaybackSession(ctx, playbackSession)
     when (
@@ -891,7 +892,9 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     Log.i("AbsAutoAdvance", "ended action=$action queueSize=${playbackQueue.size}")
     when (action) {
       PlaybackEndAction.Stop -> {
-        if (keepTransportControlsAfterEnd(action)) holdPausedNearEnd()
+        mediaProgressSyncer.finished {
+          if (keepTransportControlsAfterEnd(action)) holdPausedNearEnd()
+        }
       }
       PlaybackEndAction.PodcastAutoAdvance -> playNextAndroidAutoPodcastEpisode()
       PlaybackEndAction.StartNext -> playNextQueuedItem()
@@ -944,6 +947,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     if (!shouldStartQueuedItem(next.libraryItemId, blockMeteredRemote)) {
       Log.i("AbsAutoAdvance", "not advancing metered remote ${next.libraryItemId}")
       playbackQueue.clear()
+      mediaProgressSyncer.finished {}
       return
     }
     Log.i("AbsAutoAdvance", "advancing to ${next.libraryItemId} episode=${next.episodeId ?: "-"}")
@@ -960,12 +964,10 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
         }
       }
     }
-    // finished() returns without its callback when the listening timer is not running.
-    if (mediaProgressSyncer.listeningTimerRunning) {
-      mediaProgressSyncer.finished { startNext() }
-    } else {
-      startNext()
-    }
+    scheduleAutoAdvanceAfterCompletion(
+            onFinishedSync = { done -> mediaProgressSyncer.finished(done) },
+            onAdvance = { startNext() }
+    )
   }
 
   private fun startQueuedPlayback(entry: PlaybackQueueEntry, generation: Int) {

@@ -44,6 +44,8 @@ class MediaProgressSyncer(
   private var lastNoticeAt = 0L
   private var lastSuccessfulSyncAt = 0L
   private var pendingMark: ProgressMark? = null
+  private var syncEpoch = 0
+  private var completionSyncedSessionId: String? = null
 
   var currentPlaybackSession: PlaybackSession? = null // copy of pb session currently syncing
   var currentLocalMediaProgress: LocalMediaProgress? = null
@@ -86,9 +88,11 @@ class MediaProgressSyncer(
             "start: init last sync time $lastSyncTime with playback session id=${currentPlaybackSession?.id}"
     )
 
+    val epoch = syncEpoch
     listeningTimerTask =
             Timer("ListeningTimer", false).schedule(15000L, 15000L) {
               Handler(Looper.getMainLooper()).post() {
+                if (isSupersededSync(epoch, syncEpoch)) return@post
                 if (playerNotificationService.currentPlayer.isPlaying) {
                   // Set auto sleep timer if enabled and within start/end time
                   playerNotificationService.sleepTimerManager.checkAutoSleepTimer()
@@ -155,7 +159,23 @@ class MediaProgressSyncer(
   }
 
   fun pause(cb: () -> Unit) {
-    if (!listeningTimerRunning) return
+    val playbackState =
+            try {
+              playerNotificationService.currentPlayer.playbackState
+            } catch (_: Exception) {
+              -1
+            }
+    if (!shouldSyncPausePosition(playbackState)) {
+      listeningTimerTask?.cancel()
+      listeningTimerTask = null
+      listeningTimerRunning = false
+      Log.d(tag, "pause: playback ended; leaving the single completion sync to finished()")
+      return cb()
+    }
+
+    if (!listeningTimerRunning) {
+      return cb()
+    }
 
     listeningTimerTask?.cancel()
     listeningTimerTask = null
@@ -190,22 +210,56 @@ class MediaProgressSyncer(
   }
 
   fun finished(cb: () -> Unit) {
-    if (!listeningTimerRunning) return
-
     listeningTimerTask?.cancel()
     listeningTimerTask = null
     listeningTimerRunning = false
-    Log.d(tag, "finished: Stopping listening for $currentDisplayTitle")
-
-    sync(true, currentPlaybackSession?.duration ?: 0.0) { syncResult ->
+    if (currentPlaybackSession == null) {
+      playerNotificationService.currentPlaybackSession?.let { currentPlaybackSession = it.clone() }
+    }
+    val session = currentPlaybackSession
+    if (session == null) {
+      Log.d(tag, "finished: No playback session to sync")
       reset()
+      return cb()
+    }
+    if (!shouldStartCompletionSync(completionSyncedSessionId, session.id)) {
+      Log.d(tag, "finished: Completion sync already sent for ${session.id}")
+      return
+    }
+    completionSyncedSessionId = session.id
+    syncEpoch += 1
+    val epoch = syncEpoch
+    Log.d(tag, "finished: Stopping listening for ${session.displayTitle}")
 
-      currentPlaybackSession?.let { playbackSession ->
-        MediaEventManager.finishedEvent(playbackSession, syncResult)
+    val duration = session.duration
+    if (lastSyncTime <= 0L) lastSyncTime = System.currentTimeMillis() - 1500L
+
+    sync(true, duration, completionSync = true) {
+      if (isSupersededSync(epoch, syncEpoch)) {
+        Log.d(tag, "finished: Completion callback superseded; not resetting the new session")
+        return@sync
       }
-
+      reset()
+      MediaEventManager.finishedEvent(session, it)
       cb()
     }
+  }
+
+  fun prepareForPlayerSessionChange(incomingSession: PlaybackSession) {
+    val syncerSession = currentPlaybackSession
+    syncEpoch += 1
+    listeningTimerTask?.cancel()
+    listeningTimerTask = null
+    listeningTimerRunning = false
+    if (syncerSession != null &&
+                    !playbackSessionsReferToSameItem(syncerSession, incomingSession)
+    ) {
+      AbsLogger.info(
+              "MediaProgressSyncer",
+              "prepareForPlayerSessionChange: Detaching syncer from \"${syncerSession.displayTitle}\" (${syncerSession.mediaItemId}) before \"${incomingSession.displayTitle}\" (${incomingSession.mediaItemId})"
+      )
+    }
+    reset()
   }
 
   fun seek() {
@@ -234,14 +288,32 @@ class MediaProgressSyncer(
     }
   }
 
-  fun sync(shouldSyncServer: Boolean, currentTime: Double, cb: (SyncResult?) -> Unit) {
+  fun sync(
+          shouldSyncServer: Boolean,
+          currentTime: Double,
+          completionSync: Boolean = false,
+          cb: (SyncResult?) -> Unit
+  ) {
     if (lastSyncTime <= 0) {
-      Log.e(tag, "Last sync time is not set $lastSyncTime")
+      if (!completionSync) {
+        Log.e(tag, "Last sync time is not set $lastSyncTime")
+        return cb(null)
+      }
+      lastSyncTime = System.currentTimeMillis() - 1500L
+    }
+
+    val epoch = syncEpoch
+    val playerSession = playerNotificationService.currentPlaybackSession
+    if (shouldSkipProgressSyncDueToItemMismatch(currentPlaybackSession, playerSession)) {
+      AbsLogger.info(
+              "MediaProgressSyncer",
+              "sync: Dropping progress sync — session item ${currentPlaybackSession?.mediaItemId} != player item ${playerSession?.mediaItemId} (title: \"$currentDisplayTitle\") (currentTime: $currentTime) (session id: $currentSessionId)"
+      )
       return cb(null)
     }
 
     val diffSinceLastSync = System.currentTimeMillis() - lastSyncTime
-    if (diffSinceLastSync < 1000L) {
+    if (shouldDropSyncForDebounce(diffSinceLastSync, completionSync)) {
       return cb(null)
     }
     val listeningTimeToAdd = diffSinceLastSync / 1000L
@@ -291,8 +363,10 @@ class MediaProgressSyncer(
           rememberPending(currentTime)
           apiHandler.sendLocalProgressSync(it) { syncSuccess, errorMsg ->
             Handler(Looper.getMainLooper()).post {
-              if (syncSuccess) noteSyncSuccess(it.id, currentTime)
-              else noteSyncFailure(errorMsg, currentTime, SyncChannel.LocalSession)
+              if (!isSupersededSync(epoch, syncEpoch)) {
+                if (syncSuccess) noteSyncSuccess(it.id, currentTime)
+                else noteSyncFailure(errorMsg, currentTime, SyncChannel.LocalSession, epoch)
+              }
               cb(SyncResult(true, syncSuccess, errorMsg))
             }
           }
@@ -306,15 +380,37 @@ class MediaProgressSyncer(
       if (session == null) {
         cb(null)
       } else if (syncChannel == SyncChannel.LocalSession) {
-        sendSavedProgress(session, currentTime, cb)
+        sendSavedProgress(session, currentTime, epoch, cb)
       } else {
         AbsLogger.info("MediaProgressSyncer", "sync: Sending progress sync to server (title: \"$currentDisplayTitle\") (currentTime: $currentTime) (session id: ${currentSessionId}) (${DeviceManager.serverConnectionConfigName})")
         rememberPending(currentTime)
         apiHandler.sendProgressSync(currentSessionId, syncData) { syncSuccess, errorMsg ->
           Handler(Looper.getMainLooper()).post {
-            if (syncSuccess) noteSyncSuccess(currentSessionId, currentTime)
-            else noteSyncFailure(errorMsg, currentTime, SyncChannel.OpenSession)
-            cb(SyncResult(true, syncSuccess, errorMsg))
+            if (isSupersededSync(epoch, syncEpoch)) {
+              cb(SyncResult(true, syncSuccess, errorMsg))
+              return@post
+            }
+            if (syncSuccess) {
+              noteSyncSuccess(currentSessionId, currentTime)
+              cb(SyncResult(true, true, null))
+              return@post
+            }
+            val awaitLocalFallback = completionSync && failureKind(errorMsg) == SyncFailureKind.SessionMissing
+            noteSyncFailure(
+                    errorMsg,
+                    currentTime,
+                    SyncChannel.OpenSession,
+                    epoch,
+                    startLocalFallback = !awaitLocalFallback,
+                    reopenStream = !completionSync
+            )
+            if (awaitLocalFallback) {
+              val session = currentPlaybackSession
+              if (session == null) cb(SyncResult(true, false, errorMsg))
+              else sendSavedProgress(session, currentTime, epoch, cb)
+            } else {
+              cb(SyncResult(true, false, errorMsg))
+            }
           }
         }
       }
@@ -328,6 +424,14 @@ class MediaProgressSyncer(
 
   fun onNetworkRestored() {
     if (!pendingServerSync) return
+    if (shouldSkipProgressSyncDueToItemMismatch(
+                    currentPlaybackSession,
+                    playerNotificationService.currentPlaybackSession
+            )
+    ) {
+      Log.i(tag, "Network restored; skipping sync because syncer session does not match player")
+      return
+    }
     if (lastSyncTime <= 0L) lastSyncTime = System.currentTimeMillis() - 1500L
     val currentTime =
             playerNotificationService.getCurrentTimeSeconds().takeIf { it > 0.0 }
@@ -342,7 +446,22 @@ class MediaProgressSyncer(
     pendingMark = latestProgress(pendingMark, ProgressMark(currentTime, updatedAt))
   }
 
-  private fun sendSavedProgress(session: PlaybackSession, currentTime: Double, cb: (SyncResult?) -> Unit) {
+  private fun sendSavedProgress(
+          session: PlaybackSession,
+          currentTime: Double,
+          epoch: Int,
+          cb: (SyncResult?) -> Unit
+  ) {
+    if (isSupersededSync(epoch, syncEpoch) ||
+                    !shouldSendSavedProgressForCurrentPlayer(session, playerNotificationService.currentPlaybackSession)
+    ) {
+      AbsLogger.info(
+              "MediaProgressSyncer",
+              "sync: Skipping saved progress — session item ${session.mediaItemId} is not the current player item ${playerNotificationService.currentPlaybackSession?.mediaItemId} (title: \"${session.displayTitle}\") (currentTime: $currentTime)"
+      )
+      cb(SyncResult(false, null, null))
+      return
+    }
     val libraryItemId = session.libraryItemId
     if (libraryItemId.isNullOrEmpty()) {
       Log.i(tag, "No server item for saved progress; playback continues")
@@ -355,6 +474,15 @@ class MediaProgressSyncer(
     }
     apiHandler.getMediaProgress(libraryItemId, session.episodeId, DeviceManager.serverConnectionConfig) { progress ->
       Handler(Looper.getMainLooper()).post {
+        if (isSupersededSync(epoch, syncEpoch) ||
+                        !shouldSendSavedProgressForCurrentPlayer(
+                                session,
+                                playerNotificationService.currentPlaybackSession
+                        )
+        ) {
+          cb(SyncResult(false, null, null))
+          return@post
+        }
         if (!shouldSendProgress(lastSuccessfulSyncAt, progress?.lastUpdate)) {
           Log.i(tag, "Server progress ${progress?.lastUpdate} is newer than last sync $lastSuccessfulSyncAt; leaving it in place")
           pendingServerSync = false
@@ -364,8 +492,10 @@ class MediaProgressSyncer(
         Log.i(tag, "Open session is gone; sending saved progress through the local session endpoint")
         apiHandler.sendLocalProgressSync(session) { syncSuccess, errorMsg ->
           Handler(Looper.getMainLooper()).post {
-            if (syncSuccess) noteSyncSuccess(session.id, currentTime)
-            else noteSyncFailure(errorMsg, currentTime, SyncChannel.LocalSession)
+            if (!isSupersededSync(epoch, syncEpoch)) {
+              if (syncSuccess) noteSyncSuccess(session.id, currentTime)
+              else noteSyncFailure(errorMsg, currentTime, SyncChannel.LocalSession, epoch)
+            }
             cb(SyncResult(true, syncSuccess, errorMsg))
           }
         }
@@ -386,7 +516,14 @@ class MediaProgressSyncer(
     Log.i(tag, "Progress sync succeeded at $currentTime channel=$syncChannel")
   }
 
-  private fun noteSyncFailure(errorMsg: String?, currentTime: Double, attempted: SyncChannel) {
+  private fun noteSyncFailure(
+          errorMsg: String?,
+          currentTime: Double,
+          attempted: SyncChannel,
+          epoch: Int,
+          startLocalFallback: Boolean = true,
+          reopenStream: Boolean = true
+  ) {
     val continuation = playbackContinuationAfterSyncFailure()
     val kind = failureKind(errorMsg)
     val next = syncTargetAfterFailure(attempted, kind)
@@ -400,10 +537,16 @@ class MediaProgressSyncer(
       lastNoticeAt = now
       playerNotificationService.alertSyncFailing()
     }
-    if (attempted == SyncChannel.OpenSession && next == SyncChannel.LocalSession) {
-      currentPlaybackSession?.let { sendSavedProgress(it, currentTime) {} }
+    if (startLocalFallback && attempted == SyncChannel.OpenSession && next == SyncChannel.LocalSession) {
+      currentPlaybackSession?.let { session ->
+        if (!isSupersededSync(epoch, syncEpoch) &&
+                        shouldSendSavedProgressForCurrentPlayer(session, playerNotificationService.currentPlaybackSession)
+        ) {
+          sendSavedProgress(session, currentTime, epoch) {}
+        }
+      }
     }
-    if (reopenStreamAfterSyncFailure(kind) && !currentIsLocal) {
+    if (reopenStream && reopenStreamAfterSyncFailure(kind) && !currentIsLocal) {
       playerNotificationService.recoverLostStreamSession("progress sync $kind ($errorMsg)")
     }
   }
@@ -447,5 +590,6 @@ class MediaProgressSyncer(
     pendingMark = null
     lastNoticeAt = 0L
     lastSuccessfulSyncAt = 0L
+    completionSyncedSessionId = null
   }
 }
