@@ -48,7 +48,7 @@ export default {
       }
     },
     babel: {
-      plugins: [['@babel/plugin-proposal-private-property-in-object', { loose: true }]]
+      plugins: [['@babel/plugin-transform-private-property-in-object', { loose: true }]]
     }
   }
 }
