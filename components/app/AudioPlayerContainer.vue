@@ -10,10 +10,11 @@
 
 <script>
 import { AbsAudioPlayer, AbsLogger } from '@/plugins/capacitor'
+import { Capacitor } from '@capacitor/core'
 import { Dialog } from '@capacitor/dialog'
 import { Preferences } from '@capacitor/preferences'
 import CellularPermissionHelpers from '@/mixins/cellularPermissionHelpers'
-import { recordSeriesPlay } from '@/utils/continueSeriesActivity'
+import { recordSeriesPlay, seriesIdsFromPlay } from '@/utils/continueSeriesActivity'
 import { fetchSeriesBooks } from '@/utils/fetchSeriesBooks'
 import { playRequestAction, queueAfter, seriesContinueTarget } from '@/utils/playbackQueue'
 
@@ -201,6 +202,14 @@ export default {
       return this.resolveSeriesPlayMetadata(payload, libraryItemId)
         .then((meta) => {
           if (!meta?.libraryId || !meta.series?.length) return null
+          const seriesIds = seriesIdsFromPlay({ mediaType: 'book', series: meta.series })
+          if (Capacitor.getPlatform() === 'android') {
+            return AbsAudioPlayer.recordContinueSeries({
+              libraryId: meta.libraryId,
+              libraryItemId: String(meta.libraryItemId || '').replace(/^local_/, ''),
+              seriesIds
+            })
+          }
           return recordSeriesPlay(Preferences, {
             libraryId: meta.libraryId,
             libraryItemId: meta.libraryItemId,
@@ -237,7 +246,6 @@ export default {
       await AbsLogger.info({ tag: 'AudioPlayerContainer', message: `playLibraryItem: Received play request for library item ${payload.libraryItemId} ${payload.episodeId ? `episode ${payload.episodeId}` : ''}` })
       const libraryItemId = payload.libraryItemId
       const episodeId = payload.episodeId
-      this.noteSeriesPlayFromPayload(payload, libraryItemId)
       const startTime = payload.startTime
       const startWhenReady = !payload.paused
 
@@ -265,6 +273,8 @@ export default {
           return
         }
       }
+
+      this.noteSeriesPlayFromPayload(payload, libraryItemId)
 
       let queue = Array.isArray(payload.queue) ? payload.queue : null
       let seriesId = payload.seriesId || null

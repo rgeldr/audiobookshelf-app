@@ -22,6 +22,25 @@ test('seriesIdsFromPlay ignores podcasts', () => {
   assert.deepEqual(seriesIdsFromPlay({ mediaType: 'podcast', series: [{ id: 'x' }] }), [])
 })
 
+test('applySeriesPlay does not let an older write replace a newer play', () => {
+  let state = applySeriesPlay(emptyActivity(), {
+    libraryId: 'lib',
+    seriesIds: ['s1'],
+    libraryItemId: 'newer-book',
+    playedAt: 500
+  })
+  state = applySeriesPlay(state, {
+    libraryId: 'lib',
+    seriesIds: ['s1', 's2'],
+    libraryItemId: 'older-book',
+    playedAt: 100
+  })
+  const list = state.byLibrary.lib
+  assert.equal(list.find((r) => r.seriesId === 's1').lastPlayedAt, 500)
+  assert.equal(list.find((r) => r.seriesId === 's1').lastLibraryItemId, 'newer-book')
+  assert.equal(list.find((r) => r.seriesId === 's2').lastLibraryItemId, 'older-book')
+})
+
 test('applySeriesPlay records all series and dedupes by seriesId', () => {
   let state = emptyActivity()
   state = applySeriesPlay(state, {

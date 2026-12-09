@@ -27,8 +27,9 @@ export function applySeriesPlay(state, { libraryId, seriesIds, libraryItemId, pl
   for (const seriesId of seriesIds) {
     const entry = { seriesId, lastPlayedAt: playedAt, lastLibraryItemId: serverItemId }
     const idx = list.findIndex((row) => row.seriesId === seriesId)
-    if (idx >= 0) list[idx] = entry
-    else list.push(entry)
+    if (idx >= 0) {
+      if (playedAt >= (list[idx].lastPlayedAt || 0)) list[idx] = entry
+    } else list.push(entry)
   }
   byLibrary[libraryId] = list
   return { byLibrary }

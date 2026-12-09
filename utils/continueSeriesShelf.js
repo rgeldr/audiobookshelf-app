@@ -91,14 +91,16 @@ export async function mergeContinueSeriesIntoShelves(shelves, options) {
   const nextShelves = shelves.map((s) => ({ ...s, entities: [...(s.entities || [])] }))
   let shelfIdx = nextShelves.findIndex((s) => s.id === 'continue-series')
   if (shelfIdx < 0) {
-    nextShelves.unshift({
+    const listeningIdx = nextShelves.findIndex((s) => s.id === 'continue-listening')
+    const insertAt = listeningIdx >= 0 ? listeningIdx + 1 : 0
+    nextShelves.splice(insertAt, 0, {
       id: 'continue-series',
       label: 'Continue Series',
       labelStringKey: 'LabelContinueSeries',
       type: 'book',
       entities: []
     })
-    shelfIdx = 0
+    shelfIdx = insertAt
   }
 
   const merged = new Map()
@@ -115,10 +117,15 @@ export async function mergeContinueSeriesIntoShelves(shelves, options) {
     let books = await fetchBooks(libraryId, seriesId)
     if (books === null) books = []
 
-    let target = books.length ? findTargetBookInSeries(books, seriesId, getProgress, { onlyShowLaterBooksInContinueSeries }) : null
-    if (!target && lastLibraryItemId && fetchFallbackBook) {
-      const fallback = await fetchFallbackBook(lastLibraryItemId)
-      if (fallback) target = fallback
+    let target = null
+    if (books.length) {
+      target = findTargetBookInSeries(books, seriesId, getProgress, { onlyShowLaterBooksInContinueSeries })
+      if (!target) {
+        merged.delete(seriesId)
+        continue
+      }
+    } else if (lastLibraryItemId && fetchFallbackBook) {
+      target = await fetchFallbackBook(lastLibraryItemId)
     }
 
     if (!target) {
@@ -145,6 +152,11 @@ export async function mergeContinueSeriesIntoShelves(shelves, options) {
   const entities = [...merged.values()]
     .sort((a, b) => b.lastPlayedAt - a.lastPlayedAt)
     .map((row) => row.entity)
+
+  if (!entities.length) {
+    nextShelves.splice(shelfIdx, 1)
+    return nextShelves
+  }
 
   nextShelves[shelfIdx] = {
     ...nextShelves[shelfIdx],

@@ -125,7 +125,64 @@ test('merge drops series when every book is finished', async () => {
     fetchSeriesBooks: async () => books,
     fetchFallbackBook: async () => null
   })
-  assert.equal(merged.find((s) => s.id === 'continue-series').entities.length, 0)
+  assert.equal(merged.find((s) => s.id === 'continue-series'), undefined)
+})
+
+test('a finished series stays off the shelf even when a fallback book exists', async () => {
+  const books = [seriesBook('b1', '1', true)]
+  const activity = applySeriesPlay(emptyActivity(), {
+    libraryId: 'lib',
+    seriesIds: ['series-s'],
+    libraryItemId: 'b1',
+    playedAt: 1
+  })
+  const merged = await mergeContinueSeriesIntoShelves([], {
+    libraryId: 'lib',
+    activity,
+    getProgress: () => ({ isFinished: true }),
+    fetchSeriesBooks: async () => books,
+    fetchFallbackBook: async () => seriesBook('b1', '1', true)
+  })
+  assert.equal(merged.find((s) => s.id === 'continue-series'), undefined)
+})
+
+test('no activity and no server shelf does not insert an empty Continue Series row', async () => {
+  const merged = await mergeContinueSeriesIntoShelves([{ id: 'continue-listening', type: 'book', entities: [{ id: 'x' }] }], {
+    libraryId: 'lib',
+    activity: emptyActivity(),
+    getProgress: () => null,
+    fetchSeriesBooks: async () => [],
+    fetchFallbackBook: async () => null
+  })
+  assert.equal(merged.find((s) => s.id === 'continue-series'), undefined)
+  assert.equal(merged[0].id, 'continue-listening')
+})
+
+test('a client-only series is inserted after Continue Listening', async () => {
+  const books = [seriesBook('b1', '1', false)]
+  const activity = applySeriesPlay(emptyActivity(), {
+    libraryId: 'lib',
+    seriesIds: ['series-s'],
+    libraryItemId: 'b1',
+    playedAt: 10
+  })
+  const merged = await mergeContinueSeriesIntoShelves(
+    [
+      { id: 'continue-listening', type: 'book', entities: [] },
+      { id: 'recently-added', type: 'book', entities: [] }
+    ],
+    {
+      libraryId: 'lib',
+      activity,
+      getProgress: () => ({ isFinished: false }),
+      fetchSeriesBooks: async () => books,
+      fetchFallbackBook: async () => null
+    }
+  )
+  assert.deepEqual(
+    merged.map((s) => s.id),
+    ['continue-listening', 'continue-series', 'recently-added']
+  )
 })
 
 test('offline fallback uses last played book when series fetch is empty', async () => {

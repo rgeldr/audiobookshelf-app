@@ -7,6 +7,7 @@ import com.audiobookshelf.app.MainActivity
 import com.audiobookshelf.app.data.*
 import com.audiobookshelf.app.device.DeviceManager
 import com.audiobookshelf.app.media.MediaEventManager
+import com.audiobookshelf.app.player.ContinueSeriesActivity
 import com.audiobookshelf.app.player.CastManager
 import com.audiobookshelf.app.player.PlaybackQueueEntry
 import com.audiobookshelf.app.player.queueEpisodeId
@@ -486,6 +487,22 @@ class AbsAudioPlayer : Plugin() {
     playerNotificationService.autoAdvanceGeneration += 1
     playerNotificationService.playbackQueue.replace(entries)
     logQueueInstalled("resume", entries)
+    call.resolve()
+  }
+
+  @PluginMethod
+  fun recordContinueSeries(call: PluginCall) {
+    val libraryId = call.getString("libraryId") ?: ""
+    val libraryItemId = call.getString("libraryItemId") ?: ""
+    val seriesIds = mutableListOf<String>()
+    val raw = call.getArray("seriesIds")
+    if (raw != null) {
+      for (i in 0 until raw.length()) {
+        val id = raw.optString(i)
+        if (id.isNotEmpty()) seriesIds.add(id)
+      }
+    }
+    ContinueSeriesActivity.record(context, libraryId, seriesIds, libraryItemId)
     call.resolve()
   }
 
