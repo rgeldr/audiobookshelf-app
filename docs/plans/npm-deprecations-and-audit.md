@@ -1,16 +1,17 @@
-# Plan: npm deprecations and `npm audit` (Nuxt 2 / Capacitor Android)
+# Plan: npm deprecations, `npm audit`, and Android build warnings (Nuxt 2 / Capacitor Android)
 
-**Status:** Plan only — no `package.json`, lockfile, or build-tool changes in the planning PR. Implementation waits for Jason’s go-ahead.
+**Status:** Plan only — no `package.json`, lockfile, Gradle, or other build-tool version changes in the planning PR. Implementation waits for Jason’s go-ahead.
 
 **Repo:** `rgeldr/audiobookshelf-app` (fork of `advplyr/audiobookshelf-app`). **Primary build path:** Windows → `npm ci` → `npm run generate` → `npx cap sync android` → Android Studio / `./android/gradlew assembleDebug`. **Ship target:** personal sideloaded Android APK (static Nuxt bundle in `dist/` copied into the Android asset pipeline via Capacitor). The fork periodically merges `advplyr/master`; prefer small, reversible diffs and avoid fork-only churn unless clearly labeled.
 
-**Baseline snapshot (this plan, 2026-12-09, `master` after `npm ci`):**
+**Baseline snapshot (this plan, 2026-12-09; npm/npm audit on pre-merge `master`, Android section refreshed after merge through `e6cb22e`):**
 
 | Signal | Count |
 | --- | --- |
 | `npm warn deprecated` lines on `npm ci` | 8 unique packages (see §1) |
 | `npm audit` | **74** total (12 low, 25 moderate, 34 high, 3 critical) |
 | `npm audit --omit=dev` | **72** total (dev-only tree accounts for **2** package entries: `@capacitor/cli`, `sucrase`) |
+| Android Gradle Plugin vs `compileSdk 36` | **Warning** on `installDebug` / configuration (see §8) — AGP **8.8.2** tested through API **35** only |
 
 Assumptions (state explicitly per Karpathy guidelines):
 
@@ -23,7 +24,7 @@ Assumptions (state explicitly per Karpathy guidelines):
 ## Standing rules (implementation PR)
 
 1. **Karpathy guidelines** (`.cursor/rules/karpathy-guidelines.mdc`): state assumptions; smallest change; surgical edits; verifiable success criteria before claiming done.
-2. **TDD:** New/changed **application** code still gets unit tests first. **Dependency and config-only changes are exempt** from “write a failing test first”; verification is **existing suites + full generate/Capacitor/Android build** (§5).
+2. **TDD:** New/changed **application** code still gets unit tests first. **Dependency-only, npm config-only, and Android Gradle config-only changes are exempt** from “write a failing test first”; verification is **existing suites + full generate/Capacitor/Android build** (§5).
 3. **`/review-bugbot`** on the implementation PR; fix findings (add tests when application code changes). If Bugbot is unavailable, manual diff review against this plan and say so in the PR.
 4. **CI green** — at minimum the workflow in `.github/workflows/build-apk.yml` (`npm ci`, `npm run generate`, `npx cap sync`, `assembleDebug`) plus `npm test` and `./android/gradlew :app:testDebugUnitTest` when touching Android/Kotlin.
 5. **Upstream-friendly:** Prefer `overrides` / direct dep patch bumps over editing `node_modules`. Document fork-only choices in the implementation PR. Consider upstreaming isolated fixes (e.g. Babel plugin rename in `nuxt.config.js`) separately from fork-only `overrides`.
@@ -243,8 +244,11 @@ Implement as **one or two small PRs** after approval:
 3. **`epubjs`:** `0.3.88` → `0.3.93` (direct dep pin).
 4. **`npm audit fix`** (default, **without** `--force`); re-run audit and **revert** any unexpected major downgrades (watch `@nuxtjs/axios`).
 5. Record **before/after** warning and audit counts in the PR description.
+6. **Android Gradle Plugin (§8):** bump `com.android.tools.build:gradle` from **8.8.2** → **8.9.2** (minimum **8.9.1**) in `android/build.gradle` only — **no** `compileSdk` / `targetSdk` change (stay at **36**, matching upstream).
 
-**Expected outcome:** Deprecation count drops by **1** (repo Babel name) to **0** for glob@10 if overridden; Babel proposal warnings likely remain until tier 2 overrides. Audit total may drop modestly (exact number is empirical — dry-run on baseline still reported 74).
+**Expected outcome:** Deprecation count drops by **1** (repo Babel name) to **0** for glob@10 if overridden; Babel proposal warnings likely remain until tier 2 overrides. Audit total may drop modestly (exact number is empirical — dry-run on baseline still reported 74). Android configuration should no longer print the **“recommend using a newer Android Gradle plugin to use compileSdk = 36”** warning on `assembleDebug` / `installDebug`.
+
+**Recommended AGP / Gradle (Android tier 1):** **AGP 8.9.2** (floor **8.9.1** per [minimum tools for API level](https://developer.android.com/build/releases/about-agp#api-level-support)), **Gradle wrapper 8.11.1** (unchanged — already meets AGP 8.9’s minimum), **JDK 17+** for Gradle (Jason’s **Temurin 21** in Android Studio and CI Java 21 are fine).
 
 ### Tier 2 — Medium (needs manual testing)
 
@@ -285,7 +289,8 @@ Capture **before** and **after** metrics in the implementation PR.
 | Unit tests | `npm test` | All Node tests pass (`utils/*.test.mjs`) |
 | Static bundle | `npm run generate` | Exit 0; `dist/` produced |
 | Capacitor | `npx cap sync android` | Exit 0 |
-| Android debug APK | `./android/gradlew assembleDebug -p android --no-daemon` | Exit 0 |
+| Android debug APK | `./android/gradlew assembleDebug -p android --no-daemon` | Exit 0; **no** AGP/`compileSdk 36` mismatch warning |
+| Install debug (device/emulator) | `./android/gradlew :app:installDebug -p android --no-daemon` | Exit 0; same warning check (Jason’s local repro) |
 | Kotlin unit tests | `./android/gradlew :app:testDebugUnitTest -p android --no-daemon` | Exit 0 |
 | Audit | `npm audit` and `npm audit --omit=dev` | Counts documented; critical runtime (`xmldom` path) addressed or explicitly accepted |
 
@@ -293,19 +298,101 @@ Capture **before** and **after** metrics in the implementation PR.
 
 ---
 
-## 6. Open questions (for Jason before implementation)
+## 6. Android Gradle Plugin vs `compileSdk 36`
+
+### 6.1 Symptom (Jason, `gradlew installDebug`)
+
+```text
+WARNING: We recommend using a newer Android Gradle plugin to use compileSdk = 36.
+This Android Gradle plugin (8.8.2) was tested up to compileSdk = 35.
+```
+
+This is a **compatibility advisory**, not a failed build. It means the project’s **`compileSdk`** is above the API level Google **tested** against the pinned **Android Gradle Plugin (AGP)**. Builds can still succeed; Google recommends aligning versions.
+
+### 6.2 Where versions are set today
+
+| Setting | Value | File |
+| --- | --- | --- |
+| **AGP classpath** | `com.android.tools.build:gradle:8.8.2` | `android/build.gradle` (`buildscript.dependencies`) |
+| **`compileSdk` / `targetSdk`** | **36** | `android/variables.gradle` → `compileSdkVersion`, `targetSdkVersion` |
+| **`minSdk`** | 24 | `android/variables.gradle` |
+| **Module `compileSdk`** | `rootProject.ext.compileSdkVersion` | `android/app/build.gradle` (`android.compileSdk`) |
+| **Gradle wrapper** | **8.11.1** | `android/gradle/wrapper/gradle-wrapper.properties` |
+| **Kotlin Gradle plugin (classpath)** | **2.0.0** | `android/build.gradle` `ext.kotlin_version` (used for `kotlin-gradle-plugin`) |
+| **Kotlin libs version (ext)** | **2.1.0** | `android/variables.gradle` `kotlin_version` (used by `app/build.gradle` dependencies) |
+| **App JVM toolchain** | **17** | `android/app/build.gradle` `kotlin { jvmToolchain(17) }` |
+| **CI JDK** | **21** (Temurin) | `.github/workflows/build-apk.yml` |
+| **Google Services plugin** | 4.4.2 | `android/build.gradle` |
+
+Capacitor wires in via `android/app/capacitor.build.gradle` (generated by `cap sync`); SDK levels flow from `variables.gradle`, not from Capacitor’s npm package.
+
+**Upstream (`advplyr/audiobookshelf-app` `master`):** Same **`compileSdk`/`targetSdk` 36** in `variables.gradle` and same **AGP 8.8.2** in `android/build.gradle` — upstream has the **same warning**. A one-line AGP bump is a good **upstream PR** candidate (no fork-only fork divergence).
+
+### 6.3 Official compatibility (Google)
+
+Sources: [About Android Gradle plugin — minimum tools for API level](https://developer.android.com/build/releases/about-agp#api-level-support), [AGP 8.9.0 release notes](https://developer.android.com/build/releases/agp-8-9-0-release-notes), [AGP 8.10.0 release notes](https://developer.android.com/build/releases/agp-8-10-0-release-notes).
+
+| API / `compileSdk` | Minimum AGP | AGP release notes “max API tested” |
+| --- | --- | --- |
+| **36** | **8.9.1** | **8.9.0** documents max API **35**; **8.10.0+** documents max API **36** |
+| 35 | 8.6.0 | 8.8.x tested through 35 (current warning) |
+
+**Smallest safe fix (recommended):** bump AGP to **8.9.2** (latest **8.9.x** patch with R8/shrinker fixes) — meets the **8.9.1** floor for API 36.
+
+**Gradle wrapper:** AGP **8.9** requires Gradle **≥ 8.11.1** ([compatibility table](https://developer.android.com/build/releases/about-agp#updating-gradle)). The repo already uses **`gradle-8.11.1-all`** — **no wrapper bump** required for AGP 8.9.2.
+
+**JDK:** AGP 8.9 minimum **JDK 17** for running Gradle/AGP. Jason’s **JDK 21** (Android Studio / Temurin) is supported. CI already uses Java **21**. The app module’s **`jvmToolchain(17)`** bytecode target stays as-is unless a separate Kotlin/JVM bump is desired.
+
+**Do not** use `android.suppressUnsupportedCompileSdk` in `gradle.properties` for this — that only hides the warning; the plan is to **match** supported versions.
+
+**Alternative (not smallest):** AGP **8.10.x** if we want release notes that explicitly list “max API level **36**” (8.10.0+). Prefer **8.9.2** first; escalate to 8.10.x only if a warning persists after 8.9.2.
+
+**Out of scope / wrong fix:** Lowering `compileSdk`/`targetSdk` to **35** would silence the warning but **diverges** from upstream’s Android 16 targeting and is not merge-friendly.
+
+### 6.4 Capacitor 6 / 7 and Kotlin constraints
+
+| Concern | Assessment |
+| --- | --- |
+| **`@capacitor/android@7`** (runtime, `package.json`) | Uses the **app’s** AGP from `android/build.gradle`, not its internal `node_modules/@capacitor/android/capacitor/build.gradle` (that file’s **8.7.2** is for publishing the Capacitor AAR only). Capacitor 7 is routinely built with AGP **8.2+**; **8.9.2** is within normal support. |
+| **`@capacitor/cli@6`** (dev) | Does not pin app AGP; **`cap sync`** regenerates Capacitor Gradle snippets but leaves root `build.gradle` alone. CLI 6→7 is a **separate** npm tier-2 item (§3). |
+| **Kotlin** | App already uses **Kotlin 2.0+** plugin and **2.1.0** stdlib via `variables.gradle`. AGP **8.9.2** supports Kotlin **2.0 / 2.1** in current Android Studio tracks. Optional hygiene: align `build.gradle` `ext.kotlin_version` **2.0.0** with **2.1.0** in `variables.gradle` in the same PR if the Kotlin plugin is bumped to **2.1.0** — **not required** for the AGP warning fix; treat as follow-up if sync warnings appear. |
+| **Cordova plugins** | `cordovaAndroidVersion` in `variables.gradle`; no known AGP 8.9 blocker for this project. |
+
+### 6.5 Tier placement
+
+| Item | Tier |
+| --- | --- |
+| AGP **8.8.2 → 8.9.2** (single classpath line) | **Tier 1 — safe now** (§3) |
+| Gradle wrapper stay **8.11.1** | Tier 1 (no change) |
+| AGP **8.10+** / Gradle **8.13+** ladder | Tier 2 — only if needed for a future **`compileSdk` 36.1** (min AGP **8.13.0**) or Studio-driven upgrades |
+| AGP 9.x + Gradle 9.x | Tier 3 — major toolchain; Capacitor/Nuxt unaffected but high validation cost |
+
+### 6.6 Verification (Android-specific)
+
+Same standing rules as §5: **no new Kotlin unit tests required** for AGP-only bump (build-config exempt from TDD); run existing **`ContinueSeriesActivityTest`** and full `:app:testDebugUnitTest` suite.
+
+1. `./android/gradlew :app:testDebugUnitTest -p android --no-daemon`
+2. `./android/gradlew assembleDebug -p android --no-daemon`
+3. `./android/gradlew :app:installDebug -p android --no-daemon` (with device/emulator — Jason’s repro)
+4. Confirm log output has **no** `compileSdk = 36` / “tested up to compileSdk = 35” **WARNING** from AGP (other warnings such as `flatDir` may remain — separate issue).
+
+---
+
+## 7. Open questions (for Jason before implementation)
 
 1. **Upstream:** Should tier 1 items that touch `nuxt.config.js` be PR’d to `advplyr/audiobookshelf-app` separately, with fork carrying only `overrides`/epubjs?
 2. **`overrides` policy:** Comfort level with fork-only `package.json` overrides vs minimizing diff for merges?
 3. **EPUB/PDF threat model:** Are ebooks always from a **trusted** home server library? (Affects priority of `pdfjs-dist` work vs accepting risk.)
 4. **Capacitor CLI 6 → 7:** Any Windows/Android Studio constraint against bumping dev CLI now?
 5. **Axios strategy:** Prefer **override** only, or start shifting Capacitor builds to **`$nativeHttp` only** (larger diff, smaller runtime attack surface)?
+6. **AGP upstream:** PR **8.9.2** bump to `advplyr/audiobookshelf-app` first, or fork-only until validated on Windows `installDebug`?
 
 ---
 
-## 7. Planning PR checklist
+## 8. Planning PR checklist
 
 - [x] Baseline `npm ci` / `npm audit` captured in this document
 - [x] Dependency paths documented per deprecated package
+- [x] AGP / `compileSdk 36` warning documented (§6)
 - [ ] Implementation PR (separate) after owner approval
 - [ ] `/review-bugbot` on implementation PR (or manual review noted)
