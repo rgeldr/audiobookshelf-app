@@ -4,7 +4,61 @@
 
 **Repo:** `rgeldr/audiobookshelf-app` (fork of `advplyr/audiobookshelf-app`). **Scope:** Android-first (REDMAGIC 12 Pro; home widget, Android Auto, lock screen, mostly downloaded mp3/m4b at 1.25×, self-hosted server).
 
-**Problem:** The phone app is not updating book progress. The last four books Jason listened to (~one week) still show about **1%** even though he has listened much further.
+**Problem:** The phone app is not updating book progress. The last four books Jason listened to show about **~1%** on phone and server even though he finished or nearly finished them.
+
+---
+
+## Root cause (confirmed — owner phone logs, Dec 9)
+
+**What happens on every series auto-advance:** `preparePlayer` switches `PlayerNotificationService.currentPlaybackSession` to the **next** book, but **`MediaProgressSyncer` keeps syncing the previous book’s `PlaybackSession`** until `mediaProgressSyncer.play()` runs on a later `isPlaying=true` (often **~15s** — one timer period). The timer calls `getCurrentTimeSeconds()` on the **new** ExoPlayer (~17 s into the new track) while logging/sending under the **old** session id, title, and `libraryItemId`.
+
+**Smoking-gun log (07.1 → 07.2):**
+
+| Time | Event |
+| --- | --- |
+| 11:43:26 | 07.1 *Something Borrowed* — last good sync `currentTime=3807.599`, session `0f4f2da9`; `isPlaying=false` `playbackState=4` (ENDED) |
+| 11:43:27 | `preparePlayer` opens session `f7ce40b3` for item `9a001ec9` (**07.2**) — direct play |
+| 11:43:42.624 | Sync still titled **07.1** / session **`0f4f2da9`** with **`currentTime=17.492`** (new book position) → `OpenSession` |
+| 11:43:42.661 | **404** `SessionMissing` → channel `LocalSession` |
+| 11:43:42.668 | Stream reopen for **new** session at ~17.5 s; 07.2 then syncs correctly on replacement session `13c70d13` |
+
+Same pattern: **07.2 → 08** (`12:58:55`, stale `13c70d13` + ~17 s); **07 → Dead Beat** (`10:50:42`, ~18 s on prior session after good sync at 54033 s).
+
+**Server damage:** `POST /api/session/local` (and related fallback) upserts progress for the **previous** `libraryItemId` with **~17–18 s** `currentTime` and **`isFinished=false`**, wiping completion. Hence **all four recent books ~1%**, **not finished**, **Started 2026-12-09** on 07.2 (last corrupt write on advance to 08).
+
+**Code path (hypothesis → confirmed):**
+
+```521:522:android/app/src/main/java/com/audiobookshelf/app/player/PlayerNotificationService.kt
+    currentPlaybackSession = playbackSession
+    ContinueSeriesActivity.recordFromPlaybackSession(ctx, playbackSession)
+```
+
+`preparePlayer` does **not** stop/rebind `MediaProgressSyncer` (contrast `AbsAudioPlayer.prepareLibraryItem`, which calls `stop`/`reset` for manual plays).
+
+```89:105:android/app/src/main/java/com/audiobookshelf/app/media/MediaProgressSyncer.kt
+    listeningTimerTask =
+            Timer("ListeningTimer", false).schedule(15000L, 15000L) {
+              ...
+                  val currentTime = playerNotificationService.getCurrentTimeSeconds()
+                  if (currentTime > 0) {
+                    sync(shouldSyncServer, currentTime) { ... }
+```
+
+Timer uses **player** time + **syncer’s** `currentPlaybackSession` (stale after advance).
+
+```311:317:android/app/src/main/java/com/audiobookshelf/app/media/MediaProgressSyncer.kt
+        apiHandler.sendProgressSync(currentSessionId, syncData) { syncSuccess, errorMsg ->
+          ...
+            else noteSyncFailure(errorMsg, currentTime, SyncChannel.OpenSession)
+```
+
+404 → `noteSyncFailure` → `sendSavedProgress` on **stale** session (~403–404) → `sendLocalProgressSync` with old **`libraryItemId`** + wrong **`currentTime`**.
+
+**Auto-advance does not finish the old book first:** `playNextQueuedItem` calls `finished { startNext() }` only if `listeningTimerRunning` (~963–967); **`startQueuedPlayback` → `preparePlayer` with no `stop(true)` / `finished`**. End of 07.1 at 3807 s never gets **`isFinished`** on server before corrupting sync.
+
+**Confidence:** **Certain** (logs + code alignment). PR #8 **LocalSession fallback** amplifies damage after 404; PR #20 **Continue Series queue** increases auto-advance frequency — neither is the core rebind bug.
+
+---
 
 **Owner-confirmed (where it looks wrong):**
 
@@ -23,15 +77,14 @@ The **server web UI** shows the same wrong progress. Example: *Dresden Files 07.
 - Server still shows **~1%** and **not finished** — so for that entire session, **neither** periodic position syncs **nor** end-of-book / `isFinished` updates reached the server.
 - Likely build: **today’s `master`** (`e6cb22e`, Continue Series) **or** prior **`7fdbaa0`** (rewind-on-resume merge). Diff between those commits touches **only** `ContinueSeriesActivity.recordFromPlaybackSession` in native code (§3.7) — rewind **`PlayerListener`** changes are in **`7fdbaa0`** either way.
 
-**Interpretation:** At most one early server write (~34 s ≈ 1% of 56 min) may have landed; the **sync pipeline did not run or did not reach the server** for the rest of the book **including at end**. “Started 2026-12-09” matches **first touch today**, not “reset on every play” as the sole explanation.
+**Revised interpretation (post-logs):** 07.2 **did** sync correctly mid-book (`13c70d13`, ~1663 s+). Server **1%** is the **corrupt advance write** (~17 s via stale session + LocalSession), not “no sync for 56 minutes.” The **previous** book in each advance pair lost **finished** state and **true** progress the same way.
 
-**Still unconfirmed:**
+**Still useful to confirm:**
 
 | Question | Why it matters |
 | --- | --- |
-| When reopening a title, does **playback resume** near the real position or snap back to ~1%? | Local Realm/bookmark ahead vs server/server-pull on resume. |
-| Play starts with **`local_` id** or **server library item id** for downloaded books? | Chooses `/api/session/local` vs `/api/session/:id/sync` path (§1.2). |
-| Main **library** grid — same ~1%? | Expected yes (same cards). |
+| Resume **07.2** locally — finished or ~17 s? | Realm may still hold real progress; server does not. |
+| **Continue Series** + series queue on for these listens? | Explains `StartNext` auto-advance path. |
 
 ---
 
@@ -197,7 +250,7 @@ That payload is what `sendLocalProgressSync` sends (`ApiHandler.createPartialPla
 
 **`startQueuedPlayback`**: does **not** call `mediaProgressSyncer.stop(true)` before `preparePlayer` for the next book (~995–1013) — session handoff depends on end sync above.
 
-**Dresden case:** Finished today + likely **Continue Series** queue → strong fit for **§3.0 timer never running** and/or **§3.8 auto-advance skipping `finished()`**, explaining **not finished** on server after full listen.
+**Dresden case (logs):** 07.2 **synced mid-book**; server **1%** = **stale-session tick + LocalSession** on advance to 08, not absent timer for 56 min. 07.1 **ENDED** without finished sync before 07.2 `preparePlayer`.
 
 ### 1.3 Native Android: save and sync (detail)
 
@@ -257,7 +310,7 @@ So **audio progress ahead of server is not flushed on app open**; recovery depen
 
 | Change | Commits / PR | Progress impact | Risk for this bug |
 | --- | --- | --- | --- |
-| **Keep playing when sync fails** | PR #8, `985da879`, `ProgressSync.kt`, `MediaProgressSyncer.kt` | Retries; local session fallback; `shouldSendProgress` gate | **High (primary suspect):** can **block further server updates** after first ~1% sync while playback continues |
+| **Keep playing when sync fails** | PR #8, `985da879`, `ProgressSync.kt`, `MediaProgressSyncer.kt` | Retries; local session fallback; `shouldSendProgress` gate | **High (amplifier):** **LocalSession** persists corrupt progress after stale-session 404 |
 | **Non-blocking token refresh** | PR #11, `ApiHandler.kt`, `TokenRefresh.kt` | 401 → refresh → retry; play/stream not blocked | **Medium:** failed refresh on sync requests → prolonged `pendingServerSync`; fewer socket updates |
 | Lock-screen pause / 5‑min buffer / stream recovery | `PauseResume.kt`, `StreamRecovery.kt` | Playback survival | Low for **stuck %** unless sessions never enter `mediaProgressSyncer.play` |
 | Widget cold start / resume bookmark | PR #15–16, `PauseResume.kt`, `PlayerNotificationService.kt` | Play without WebView | **Medium:** if `libraryItemId` / `serverConnectionConfigId` missing on session → **no** `sendLocalProgressSync` (`MediaProgressSyncer.kt` ~286–300, `sendSavedProgress` ~347–350) |
@@ -270,39 +323,35 @@ So **audio progress ahead of server is not flushed on app open**; recovery depen
 
 ---
 
-## 3. Most likely root causes (ranked) — server wrong = sync path
+## 3. Root causes (ranked)
 
-**Dresden 07.2 constraint:** A **complete** listen ending **today ~1 PM MST** with server still at **1% + not finished** rules out “display-only” as the main failure. Either the **15s timer never drove server sync** for ~56 min, and/or **end-of-book `finished` / `pause` sync never ran** — especially on the **auto-advance** path to the next series book (§1.2.2).
+### 3.0 Stale syncer session on auto-advance (CONFIRMED) — **§ Root cause**
 
-| Dresden example | Rough math |
+See **Root cause (confirmed)** at top. Summary: **stale `MediaProgressSyncer.currentPlaybackSession` + player `currentTime`** → 404 → **LocalSession** writes **~1%** on **wrong** `libraryItemId`; **no `finished`** sync for completed book.
+
+| ~17 s on server | ~1% of typical Dresden novel (~30 h) or ~1% of 56 min short = ~34 s — log shows **17–18 s** (start of next track) |
 | --- | --- |
-| 56 min duration | 3360 s total |
-| 1% progress | ~34 s `currentTime` |
-| 15 s sync interval | **~224** possible ticks in one sitting — **0–1** reaching server implies systemic skip/fail, not drift |
 
-### 3.0 `listeningTimerRunning` never true (or server leg never sent) — **confidence: very high** for full listen stuck at 1%
+**Contributing code gaps:**
 
-**Symptoms:** Matches Dresden (finished, server not finished); also matches “week of listening” if most sessions never establish the timer.
+1. `preparePlayer` updates PNS session, not syncer (`PlayerNotificationService.kt` ~521).
+2. `playNextQueuedItem` / `startQueuedPlayback` — no `mediaProgressSyncer.stop(true)` / `finished` before next `preparePlayer` (~939–1013).
+3. `sync()` — no guard that `playerNotificationService.currentPlaybackSession?.mediaItemId == currentPlaybackSession?.mediaItemId` (~237).
+4. `noteSyncFailure` → `sendSavedProgress(staleSession, …)` + `reopenStreamAfterSyncFailure` on corrupt 404 (~403–407).
 
-**How it happens:**
+### 3.0b Timer never rebound (subset of 3.0) — **confidence: certain** on advance window
 
-1. **`mediaProgressSyncer.play()` never runs** — `PlayerListener.onIsPlayingChanged` returns early (`applyingRewind`, buffering edge, `lazyIsPlaying` dedup) before ~129; or `currentPlaybackSession` null on syncer.
-2. **Timer runs but only `saveLocalProgress`** — server branch skipped (`!hasNetworkConnection`, `!isConnectedToSameServer`, empty `libraryItemId`, `shouldSyncServer` false on metered &lt;60s — still should sync every 60s on cellular for 56 min).
-3. **Timer started then `pause()` stopped it** and **`play()` did not restart** on resume (less likely for continuous 56 min without pause).
+For **~15s after each advance**, the **old** timer is still armed unless `pause`/`finished`/`stop` cleared it at ENDED. Logs show corrupt sync **exactly one interval** after `preparePlayer`.
 
-**Effect:** `pause()` / `finished()` at end are **immediate returns** — **no** final position, **no** `isFinished` on server. Auto-advance goes straight to 7.3 (§3.8).
+### 3.8 Auto-advance skips completion sync — **confidence: certain** (same incident)
 
-**Verify:** AbsLogger for entire 07.2 session — absence of `MediaProgressSyncer` “Successfully synced” / presence of only one early success; check `isPlaying=true` without matching `play Dresden…` log line.
+Logs: 07.1 ENDED at **3807 s** without a final finished sync before 07.2 `preparePlayer`. `finished()` gated on `listeningTimerRunning` (~963–967). **Compound failure:** no mark-finished **then** stale tick corrupts 07.1.
 
-### 3.8 Auto-advance skips completion sync — **confidence: high** when Continue Series queue active
+### 3.1 PR #8 LocalSession fallback after corrupt 404 — **confidence: high** (amplifier)
 
-**Evidence:** `playNextQueuedItem` ~963–967; `finished()` requires `listeningTimerRunning`. Podcast path differs (~919). `PlaybackEndAction.Stop` never calls `finished()` (~893–894).
+Without stale session, 404 would still be wrong; **LocalSession** persists garbage to server. `shouldSendProgress` / reopen stream are secondary once item mismatch is fixed.
 
-**Dresden 7.2 → 7.3:** With `continueSeries` + series queue (`AudioPlayerContainer.buildSeriesQueue`), end action is **`StartNext`**. If §3.0 applies or pause cleared the timer first, **7.2 is never marked finished on server** even after full play.
-
-**Note:** e6cb22e did **not** change this logic — only added queue population on JS side and `recordFromPlaybackSession` on prepare. Bug is **pre-existing**; Continue Series **exposes** it more often.
-
-### 3.1 Subsequent server syncs blocked after first ~1% — **confidence: high** (if timer *did* run)
+### 3.2 Subsequent server syncs blocked (`shouldSendProgress`) — **confidence: medium** (other scenarios)
 
 **Mechanisms to verify in logs:**
 
@@ -314,55 +363,51 @@ So **audio progress ahead of server is not flushed on app open**; recovery depen
 
 4. **`isConnectedToSameServer` / missing `libraryItemId`**: Local path skips `sendLocalProgressSync` entirely (~286–300). Would imply **zero** server updates — less consistent with “Started today at 1%” unless stream path fired once.
 
-### 3.2 Audio progress not flushed on app open — **confidence: high** (recovery gap)
+### 3.3 Audio progress not flushed on app open — **confidence: high** (recovery gap)
 
 `syncLocalMediaProgressForUser` does **not** `PATCH` audiobook progress when local Realm is ahead of server (only ebooks, ~902–912). `local-all` only sends **saved `PlaybackSession` rows** — removed after successful in-play sync (`noteSyncSuccess` ~384). If in-play sync stalled, **opening the app does not push** local listening from `LocalMediaProgress`.
 
-### 3.3 New session metadata every play (“Started today”) — **confidence: medium–high** (explains date, not stuck % alone)
+### 3.4 “Started today” on corrupt row — **confidence: high** (symptom)
+
+Corrupt **local session** write on advance updates server `lastUpdate` / started metadata for the **wrong** book today — not a separate clock bug.
+
+### 3.5 New session metadata every local prepare — **confidence: low** (orthogonal)
 
 Each local prepare generates new `startedAt` (§1.2.1). Server may display **Started 2026-12-09** from the **first successful** `/api/session/local` today even if the user listened earlier in the week **without successful server sync**. Each **widget / cold `openServerSession`** also calls `playLibraryItem` again (new server session).
 
 **Not the same as “reset progress to 0 on every play”** for local **playback position** (Realm `currentTime` is loaded unless finished) — but **can reset server-facing `startedAt`** and contribute to confusing metadata.
 
-### 3.4 Widget / stream session churn + `stop(false)` — **confidence: medium**
+### 3.6 Widget / stream session churn + `stop(false)` — **confidence: low** (not in log path)
 
 - `openServerSession`: new `playLibraryItem` per cold resume; `positionToResume` may prefer **server** position if `progress.lastUpdate > bookmark.savedAt` (`PauseResume.kt` ~352–359) — can **start** at server 1% even when bookmark is ahead.
 - `reopenPlayback` / transcode: `stop(false)` → no final sync on transition.
 - User may play **server id** (stream) while download exists (`AudioPlayerContainer` only uses `local_` when payload says so) → open-session sync path, session expiry → 404 → fallback chain in §3.1.
 
-### 3.5 Display reads server progress only — **confidence: certain** (symptom, not cause)
+### 3.7 Display reads server progress only — **confidence: certain** (symptom)
 
 Home + series cards use `user/getUserMediaProgress` (§1.0). With server wrong, bars **must** show ~1%. Fixing sync + store refresh fixes UI without a separate card bug.
 
-### 3.6 Continue Series shelf / JS merge — **confidence: low** for sync
+### 3.9 Continue Series queue — **confidence: high** (frequency)
 
-Does not call progress APIs. **Does** install **playback queue** → triggers §3.8 more often when setting enabled.
-
-### 3.7 Build scope (`7fdbaa0` vs `e6cb22e`) — **confidence: n/a** (narrowing)
-
-| Commit | Native progress-related diff |
-| --- | --- |
-| `7fdbaa03` (rewind-on-resume) | `PlayerListener.kt` refactor: `ResumePauseClock`, `applyingRewind` early return, pause clock, removed commented `checkCurrentSessionProgress` |
-| `e6cb22e9` (Continue Series) | Single line: `ContinueSeriesActivity.recordFromPlaybackSession` in `preparePlayer` |
-
-**Conclusion:** Investigate **§3.0 / §3.8** and PR #8 `shouldSendProgress` on either build; e6cb22e alone is unlikely to **introduce** “no sync for 56 min” except via **queue → auto-advance**.
+`AudioPlayerContainer.buildSeriesQueue` + `PlaybackEndAction.StartNext` — more advances ⇒ more corrupt writes. `e6cb22e` adds shelf/record only; **advance/sync bug is pre-existing**.
 
 ---
 
 ## 4. Minimal fix plan (implementation PR)
 
-**Primary goal:** Reliable **phone → server** position updates during and after playback. **Secondary:** UI reads merged progress so brief server lag does not show ~1% while local is ahead.
+**Primary goal:** Stop **wrong-item** sync on auto-advance; **mark finished** on the book that ended; never POST local/open progress where **player item ≠ session item**. **Secondary:** merged UI + connect-time push (§4.2–4.5).
 
-### 4.0 End-of-book and auto-advance sync (addresses §3.0, §3.8) — **P0**
+### 4.0 Rebind syncer + session handoff on advance (addresses confirmed §3.0) — **P0**
 
-- Add **`syncProgressForce`** (or similar) used when `!listeningTimerRunning` but `currentPlaybackSession` has `currentTime > 0` / `STATE_ENDED`: run `sync(true, …)` and/or **`finished`** semantics (`currentTime = duration`, server `isFinished`).
-- **`playNextQueuedItem`**: always run completion sync for the **ending** session **before** `startNext()` / `preparePlayer` next — **do not** gate on `listeningTimerRunning`. Invoke `cb` even when no-op.
-- **`handlePlaybackEnded` + `Stop`**: call same completion sync for non-queue book finish (not only `holdPausedNearEnd`).
-- Fix **`pause`/`finished` early return** to call `cb()` and/or delegate to force sync so `PlayerListener` never stalls waiting.
+1. **`preparePlayer` / session change:** After `currentPlaybackSession = playbackSession`, call **`mediaProgressSyncer.stop(true)`** or **`reset` + `currentPlaybackSession = playbackSession`** on the syncer **before** ExoPlayer loads the new item; **do not** let the 15s timer fire with the previous session. Mirror `AbsAudioPlayer.prepareLibraryItem` handoff.
+2. **`playNextQueuedItem` / `startQueuedPlayback`:** **Before** next `preparePlayer`, sync **ending** session with **`currentTime = duration`**, **`isFinished=true`** — **not** gated on `listeningTimerRunning`. Async: await completion callback, **then** `preparePlayer` next (same pattern as podcast `finished` ~919).
+3. **`sync()` guard:** If `playerNotificationService.currentPlaybackSession?.mediaItemId` (or `libraryItemId`) **≠** `currentPlaybackSession?.mediaItemId`, **log + skip** (no open-session or local POST). Never combine **new** `getCurrentTimeSeconds()` with **old** session id/title.
+4. **`noteSyncFailure` / SessionMissing → LocalSession:** Run **`sendSavedProgress` / `sendLocalProgressSync` only** when stale session’s item **matches** PNS **current** item; on item mismatch after 404, **reopen stream for current session only** — do **not** upsert progress for the prior book.
+5. **`pause`/`finished`:** Force-sync when ending book even if timer already stopped; always invoke callbacks so advance does not deadlock.
 
-**Tests:** Kotlin — timer never started + `handlePlaybackEnded` with queue → assert `sendLocalProgressSync` or `sendProgressSync` with `currentTime ≈ duration`; auto-advance does not call `preparePlayer` until completion callback fires.
+**Tests (TDD, write first):** `AutoAdvanceSyncTest.kt` — (a) simulate `preparePlayer` B while syncer still bound to A + timer tick → **no** `sendProgressSync(A)` / **no** `sendLocalProgressSync` for A with B’s time; (b) advance queue → A gets finished sync **before** B prepares; (c) repro **“old item progress overwritten with ~17s”** asserted absent.
 
-### 4.1 Fix `shouldSendProgress` / fallback gating (addresses §3.1) — **P0**
+### 4.1 Fix `shouldSendProgress` / fallback gating (addresses §3.2) — **P1** (after mismatch guard)
 
 - Compare **`currentTime`** (and `pendingMark`) against server `getMediaProgress` result, not timestamps alone.
 - Initialize `lastSuccessfulSyncAt` from **local progress `lastUpdate`** or last known good sync, not `playbackSession.updatedAt == 0`.
@@ -395,12 +440,10 @@ Reduces “Started today” on every play when server already has history.
 
 `getMergedMediaProgress` on cards + update `user.mediaProgress` on `onLocalMediaProgressUpdate` when local is newer — **after** sync fixes, prevents transient UI lag.
 
-### 4.6 Ensure timer starts after prepare (addresses §3.0) — **P1**
+### 4.6 Ensure timer bound after prepare — **P1**
 
-- After `preparePlayer`, if `playWhenReady` and player playing, assert `listeningTimerRunning` or call `mediaProgressSyncer.play(currentPlaybackSession)` from `STATE_READY` if missing.
-- Audit `ResumePauseClock.applyingRewind` early return: do not skip the **only** `isPlaying=true` that starts sync; narrow guard to rewind seek window only.
-
-**Tests:** Regression for rewind build — play → must log timer start within one `STATE_READY`.
+- Optionally call `mediaProgressSyncer.play(currentPlaybackSession)` from `preparePlayer` when direct-playing (not only `onIsPlayingChanged`) so rebound is not delayed 15s.
+- Audit `ResumePauseClock.applyingRewind` — unrelated to advance bug but still worth regression test.
 
 ---
 
@@ -408,11 +451,12 @@ Reduces “Started today” on every play when server already has history.
 
 | Order | Test file | Reproduces |
 | --- | --- | --- |
-| 1 | `android/.../AutoAdvanceSyncTest.kt` (new) | Queue advance with `!listeningTimerRunning` still completion-syncs finished book (Dresden §3.8) |
-| 2 | `android/.../ProgressSyncTest.kt` | `shouldSendProgress` position-aware case (§4.1) |
-| 3 | `android/.../SyncLocalMediaProgressTest.kt` (new) | Audio local-ahead triggers PATCH (§4.2) |
-| 4 | `store/user.mergedProgress.test.mjs` (new) | Server 0.01 vs local 0.45 → merged 0.45 |
-| 5 | `utils/continueSeriesShelf.test.mjs` | Already uses `getProgress`; ensure merged getter compatible |
+| 1 | `android/.../AutoAdvanceSyncTest.kt` (new) | **Log repro:** first periodic sync after auto-advance must **not** use **old** session id/title with **new** `currentTime`; ended book gets **finished** sync before next prepare |
+| 2 | `android/.../AutoAdvanceSyncTest.kt` | **Server damage repro:** assert **no** `POST /api/session/local` (or open sync) for **prior** `libraryItemId` with ~17s after advance |
+| 3 | `android/.../ProgressSyncTest.kt` | `shouldSendProgress` position-aware case (§4.1) |
+| 4 | `android/.../SyncLocalMediaProgressTest.kt` (new) | Audio local-ahead triggers PATCH (§4.2) |
+| 5 | `store/user.mergedProgress.test.mjs` (new) | Server 0.01 vs local 0.45 → merged 0.45 |
+| 6 | `utils/continueSeriesShelf.test.mjs` | Already uses `getProgress`; ensure merged getter compatible |
 
 Existing `ProgressSyncTest.kt` must keep passing; extend, do not break “newer device” protection when server is ahead in **both** dimensions.
 
@@ -420,17 +464,20 @@ Existing `ProgressSyncTest.kt` must keep passing; extend, do not break “newer 
 
 ## 6. Recovery (existing installs)
 
-| Situation | After fix ships |
-| --- | --- |
-| **Local Realm ahead of server (likely for week of listening)** | §4.2 push on app open; or play 30s online after fix. Jason should **not** need to re-listen entire books if Realm retained position. |
-| **Server and local both at ~1%** | No automatic recovery of lost time; manual seek or discard progress on server. |
-| **Wrong “Started” date only** | §4.3 metadata fix going forward; optional one-time server/admin correction for display. |
+**Jason’s four books (~1%, not finished, Started 2026-12-09):** Each was the **previous** book in an auto-advance pair; server row matches **~17–18 s** corrupt write, not true listen position.
 
-**Without a code change:** Server will **not** catch up from device — connect-time flush does not PATCH audio today (§3.2).
+| Action | Recommendation |
+| --- | --- |
+| **Server / web UI** | **Manual:** Mark **finished** (or set `currentTime` / progress) for **07.1, 07.2, 08, Dead Beat** (exact titles from library) — user knows he completed them. |
+| **Automatic server repair from app** | **Should not** by default — no reliable signal which ~1% rows are corrupt vs intentional; bulk “fix” risks data loss. After §4.2, **optional** future “push local ahead” could help **if** Realm still has true position — **not** a substitute for marking finished when local also shows corrupt. |
+| **After fix ships** | New listens + advance will stop corrupting; §4.2 may push **local-ahead** on connect for books still at real position in Realm. |
+| **Re-listen** | Only if neither server nor local has truth. |
+
+**Without fix + without manual server edit:** Progress stays wrong; opening app may **pull** server ~1% onto device (`syncLocalMediaProgressForUser` server-newer branch).
 
 ---
 
-## 7. Logs on the phone (if root cause still unclear)
+## 7. Logs on the phone (confirmed Dec 9 — patterns below)
 
 **In-app:** Settings → developer / logs if exposed; or call native `AbsLogger.getAllLogs` (logs stored in Realm via `DeviceManager.dbManager.saveLog`).
 
@@ -444,12 +491,15 @@ Existing `ProgressSyncTest.kt` must keep passing; extend, do not break “newer 
 | `ApiHandler` / `Token refresh` | 401 loops, refresh rejected |
 | `default` | `syncLocalSessions: Failed` |
 
-**Interpretation cheat sheet:**
+**Confirmed smoking-gun pattern (auto-advance):**
 
-- Repeated **`Not sending local progress`** → check `libraryItemId`, `isConnectedToSameServer`, network.
-- **`Successfully synced local progress`** but UI unchanged → supports **3.1 / 3.5** (display/store).
-- **`leaving it in place`** → **3.2** `shouldSendProgress` block.
-- **`syncLocalMediaProgressForUser` … updated from X to Y** with small X → **3.3** server pull overwrote local.
+- `preparePlayer` opens **new** session → ~15s later sync line shows **previous title** + **previous session id** + **currentTime ~17s**.
+- `ERROR sync failed kind=SessionMissing channel=LocalSession` → `ReopenSession` → subsequent syncs use **new** book title/session correctly.
+
+**Other patterns:**
+
+- Repeated **`Not sending local progress`** → missing `libraryItemId` / server mismatch.
+- **`leaving it in place`** → `shouldSendProgress` (secondary).
 
 ---
 
@@ -457,9 +507,10 @@ Existing `ProgressSyncTest.kt` must keep passing; extend, do not break “newer 
 
 1. Unit tests in §5 pass (`npm test`, `./gradlew :app:testDebugUnitTest`).
 2. Manual: play downloaded book 2+ minutes on server library → library card % increases without app restart.
-3. Manual: airplane mode play → online → server web UI progress advances within one sync interval.
-4. Regression: second device ahead still wins when server `currentTime` truly newer.
-5. `/review-bugbot` + CI green.
+3. Manual: series auto-advance — **prior** book **finished** on server; **no** ~1% on prior after **~20s** on next book.
+4. Manual: airplane mode play → online → server advances.
+5. Regression: second device ahead still wins when server `currentTime` truly newer.
+6. `/review-bugbot` + CI green.
 
 ---
 
@@ -478,7 +529,7 @@ Existing `ProgressSyncTest.kt` must keep passing; extend, do not break “newer 
 | Area | Files (expected) |
 | --- | --- |
 | Vue store + cards | `store/user.js`, `LazyBookCard.vue`, `LazyListBookCard.vue`, `pages/item/*`, `AudioPlayerContainer.vue` |
-| Android sync | `ApiHandler.kt`, `ProgressSync.kt`, `MediaProgressSyncer.kt` (small) |
+| Android sync + player | `MediaProgressSyncer.kt`, `PlayerNotificationService.kt`, `PlaybackQueue.kt`, `ProgressSync.kt`, `ApiHandler.kt` |
 | Tests | `store/user.mergedProgress.test.mjs`, `ProgressSyncTest.kt`, new Kotlin sync test |
 
 Single implementation PR is reasonable; split only if Jason wants UI-only ship first.
