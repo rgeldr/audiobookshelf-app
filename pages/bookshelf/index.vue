@@ -38,6 +38,11 @@
 </template>
 
 <script>
+import { Preferences } from '@capacitor/preferences'
+import { loadContinueSeriesActivity } from '@/utils/continueSeriesActivity'
+import { mergeContinueSeriesIntoShelves } from '@/utils/continueSeriesShelf'
+import { fetchSeriesBooks } from '@/utils/fetchSeriesBooks'
+
 export default {
   props: {},
   data() {
@@ -118,6 +123,58 @@ export default {
     getShelfLabel(shelf) {
       if (shelf.labelStringKey && this.$strings[shelf.labelStringKey]) return this.$strings[shelf.labelStringKey]
       return shelf.label
+    },
+    mergedMediaProgress(serverLibraryItemId) {
+      const server = this.$store.getters['user/getUserMediaProgress'](serverLibraryItemId)
+      const local = this.$store.getters['globals/getLocalMediaProgressByServerItemId'](serverLibraryItemId)
+      if (server && local) {
+        const localNewer = (local.lastUpdate || 0) > (server.lastUpdate || 0)
+        return {
+          ...server,
+          isFinished: localNewer ? !!local.isFinished : !!server.isFinished,
+          progress: localNewer ? local.progress : server.progress,
+          lastUpdate: Math.max(local.lastUpdate || 0, server.lastUpdate || 0)
+        }
+      }
+      if (local) {
+        return {
+          isFinished: !!local.isFinished,
+          progress: local.progress,
+          lastUpdate: local.lastUpdate
+        }
+      }
+      return server
+    },
+    async applyContinueSeriesShelfMerge(categories) {
+      if (!this.currentLibraryId || !this.user) return categories
+      try {
+        const activity = await loadContinueSeriesActivity(Preferences)
+        const hidden = this.user?.extraData?.seriesHideFromContinueListening || []
+        const onlyShowLater = !!this.$store.getters['libraries/getCurrentLibrarySettings']?.onlyShowLaterBooksInContinueSeries
+        return await mergeContinueSeriesIntoShelves(categories, {
+          libraryId: this.currentLibraryId,
+          activity,
+          hiddenSeriesIds: hidden,
+          onlyShowLaterBooksInContinueSeries: onlyShowLater,
+          getProgress: (id) => this.mergedMediaProgress(String(id).replace(/^local_/, '')),
+          fetchSeriesBooks: (libraryId, seriesId) =>
+            fetchSeriesBooks((url) => this.$nativeHttp.get(url), (value) => this.$encode(value), libraryId, seriesId).then((books) => books || []),
+          fetchFallbackBook: async (serverLibraryItemId) => {
+            const local = await this.$db.getLocalLibraryItem(`local_${serverLibraryItemId}`)
+            if (local) {
+              return {
+                id: serverLibraryItemId,
+                libraryId: local.libraryId || this.currentLibraryId,
+                media: local.media
+              }
+            }
+            return this.$nativeHttp.get(`/api/items/${serverLibraryItemId}?minified=1`).catch(() => null)
+          }
+        })
+      } catch (error) {
+        console.error('[categories] Continue Series merge failed', error)
+        return categories
+      }
     },
     getLocalMediaItemCategories() {
       const localMedia = this.localLibraryItems
@@ -240,6 +297,9 @@ export default {
       const localCategories = this.getLocalMediaItemCategories()
       this.shelves = localCategories
       console.log('[categories] Local shelves set', this.shelves.length, this.lastLocalFetch)
+      if (!isConnectedToServerWithInternet && this.user && this.currentLibraryId) {
+        this.shelves = await this.applyContinueSeriesShelfMerge(this.shelves)
+      }
 
       if (isConnectedToServerWithInternet) {
         const categories = await this.$nativeHttp.get(`/api/libraries/${this.currentLibraryId}/personalized?minified=1&include=rssfeed,numEpisodesIncomplete`, { connectTimeout: 10000 }).catch((error) => {
@@ -251,12 +311,15 @@ export default {
           console.warn(`[categories] Failed to get server categories so using local categories`)
           this.lastServerFetch = 0
           this.lastLocalFetch = Date.now()
+          if (this.user && this.currentLibraryId) {
+            this.shelves = await this.applyContinueSeriesShelfMerge(this.shelves)
+          }
           this.isLoading = false
           console.log('[categories] Local shelves set from failure', this.shelves.length, this.lastLocalFetch)
           return
         }
 
-        this.shelves = categories.map((cat) => {
+        let mapped = categories.map((cat) => {
           if (cat.type == 'book' || cat.type == 'podcast' || cat.type == 'episode') {
             // Map localLibraryItem to entities
             cat.entities = cat.entities.map((entity) => {
@@ -266,6 +329,17 @@ export default {
               if (localLibraryItem) {
                 entity.localLibraryItem = localLibraryItem
               }
+              return entity
+            })
+          }
+          return cat
+        })
+        mapped = await this.applyContinueSeriesShelfMerge(mapped)
+        this.shelves = mapped.map((cat) => {
+          if (cat.id === 'continue-series' && (cat.type == 'book' || cat.type == 'podcast' || cat.type == 'episode')) {
+            cat.entities = cat.entities.map((entity) => {
+              const localLibraryItem = this.localLibraryItems.find((lli) => lli.libraryItemId == entity.id)
+              if (localLibraryItem) entity.localLibraryItem = localLibraryItem
               return entity
             })
           }
