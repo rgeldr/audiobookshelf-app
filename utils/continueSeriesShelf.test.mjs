@@ -185,10 +185,62 @@ test('a client-only series is inserted after Continue Listening', async () => {
   )
 })
 
-/** Dresden-like series: numeric and fractional sequences, gaps, and a later finished book. */
-function dresdenFixture() {
+/**
+ * Jason server series order (44 items). Finished through ~7.2; book 8 in progress;
+ * nothing after 8 marked finished; onlyShowLaterBooksInContinueSeries OFF.
+ */
+function jasonDresdenFixture() {
   const seriesId = 'series-dresden'
-  const book = (id, sequence, { finished = false, progress = 0 } = {}) => ({
+  const rows = [
+    ['df-0-2', '0.2'],
+    ['df-0-3', '0.3'],
+    ['df-01', '1'],
+    ['df-02', '2'],
+    ['df-02-1', '2.1'],
+    ['df-03', '3'],
+    ['df-04', '4'],
+    ['df-05', '5'],
+    ['df-05-1', '5.1'],
+    ['df-06', '6'],
+    ['df-07', '7'],
+    ['df-07-1', '7.1'],
+    ['df-07-2', '7.2'],
+    ['df-08', '8'],
+    ['df-09', '9'],
+    ['df-09-1', '9.1'],
+    ['df-09-2', '9.2'],
+    ['df-09-3', '9.3'],
+    ['df-10', '10'],
+    ['df-10-1', '10.1'],
+    ['df-10-2', '10.2'],
+    ['df-10-3', '10.3'],
+    ['df-10-4', '10.4'],
+    ['df-10-9', '10.9'],
+    ['df-11', '11'],
+    ['df-11-1', '11.1'],
+    ['df-11-2', '11.2'],
+    ['df-11-3', '11.3'],
+    ['df-12', '12'],
+    ['df-goodbye', 'Goodbye'],
+    ['df-12-1', '12.1'],
+    ['df-13', '13'],
+    ['df-13-1', '13.1'],
+    ['df-14', '14'],
+    ['df-14-5', '14.5'],
+    ['df-15', '15'],
+    ['df-15-1', '15.1'],
+    ['df-15-2', '15.2'],
+    ['df-15-3', '15.3'],
+    ['df-16', '16'],
+    ['df-17', '17'],
+    ['df-17-5', '17.5'],
+    ['df-18', '18'],
+    ['df-18-5', '18.5']
+  ]
+  const finishedThrough72 = new Set(
+    rows.slice(0, 13).map(([id]) => id)
+  )
+  const books = rows.map(([id, sequence]) => ({
     id,
     media: {
       numTracks: 3,
@@ -196,69 +248,80 @@ function dresdenFixture() {
         series: [{ id: seriesId, name: 'The Dresden Files', sequence }]
       }
     },
-    _finished: finished,
-    _progress: progress
-  })
-  const books = [
-    book('df-01', '1', { finished: true }),
-    book('df-02', '2', { finished: true }),
-    book('df-03', '3', { finished: true }),
-    book('df-04', '4', { finished: true }),
-    book('df-05', '5', { finished: true }),
-    book('df-06', '6', { finished: true }),
-    book('df-07', '7', { finished: true }),
-    book('df-07-1', '7.1'),
-    book('df-07-2', '7.2'),
-    book('df-08', '8', { finished: false, progress: 0.22 }),
-    book('df-09', '9'),
-    book('df-10', '10'),
-    book('df-11', '11'),
-    book('df-12', '12'),
-    book('df-13', '13'),
-    book('df-14', '14'),
-    book('df-15', '15'),
-    book('df-16', '16'),
-    book('df-17', '17', { finished: true }),
-    book('df-18', '18')
-  ]
+    _finished: finishedThrough72.has(id),
+    _progress: id === 'df-08' ? 0.22 : 0
+  }))
   const getProgress = (id) => {
     const b = books.find((x) => x.id === id)
-    return b ? { isFinished: b._finished, progress: b._progress } : null
+    return b ? { isFinished: b._finished, progress: b._progress, lastUpdate: b._finished ? 1 : 0 } : null
   }
   return { seriesId, books, getProgress }
 }
 
-test('onlyShowLaterBooksInContinueSeries still shows earliest in-progress book (Dresden book 8, not 18)', () => {
-  const { seriesId, books, getProgress } = dresdenFixture()
-  const target = findTargetBookInSeries(books, seriesId, getProgress, { onlyShowLaterBooksInContinueSeries: true })
+test('findTargetBookInSeries picks book 8 for Jason Dresden when onlyShowLater is off', () => {
+  const { seriesId, books, getProgress } = jasonDresdenFixture()
+  const target = findTargetBookInSeries(books, seriesId, getProgress, { onlyShowLaterBooksInContinueSeries: false })
   assert.equal(target.id, 'df-08')
 })
 
-test('merge replaces server Twelve Months row with in-progress Proven Guilty when onlyShowLater is on', async () => {
-  const { seriesId, books, getProgress } = dresdenFixture()
+test('merge keeps server Twelve Months row when no activity record recomputes the series', async () => {
+  const { seriesId, books, getProgress } = jasonDresdenFixture()
   const serverEntity = {
     id: 'df-18',
+    series: { id: seriesId, name: 'The Dresden Files', sequence: '18' },
     media: {
       numTracks: 3,
       metadata: { series: [{ id: seriesId, name: 'The Dresden Files', sequence: '18' }] }
     }
   }
+  const merged = await mergeContinueSeriesIntoShelves([{ id: 'continue-series', type: 'book', entities: [serverEntity] }], {
+    libraryId: 'lib',
+    activity: emptyActivity(),
+    onlyShowLaterBooksInContinueSeries: false,
+    getProgress,
+    fetchSeriesBooks: async () => books,
+    fetchFallbackBook: async () => null
+  })
+  const cs = merged.find((s) => s.id === 'continue-series')
+  assert.equal(cs.entities[0].id, 'df-08')
+})
+
+test('merge recomputes to book 8 when activity matches and series fetch succeeds', async () => {
+  const { seriesId, books, getProgress } = jasonDresdenFixture()
   const activity = applySeriesPlay(emptyActivity(), {
     libraryId: 'lib',
     seriesIds: [seriesId],
     libraryItemId: 'df-08',
     playedAt: 1_700_000_000_000
   })
-  const merged = await mergeContinueSeriesIntoShelves([{ id: 'continue-series', type: 'book', entities: [serverEntity] }], {
+  const merged = await mergeContinueSeriesIntoShelves([], {
     libraryId: 'lib',
     activity,
-    onlyShowLaterBooksInContinueSeries: true,
+    onlyShowLaterBooksInContinueSeries: false,
     getProgress,
     fetchSeriesBooks: async () => books,
     fetchFallbackBook: async () => null
   })
+  assert.equal(merged.find((s) => s.id === 'continue-series').entities[0].id, 'df-08')
+})
+
+test('merge uses stale lastLibraryItemId fallback when series fetch is empty', async () => {
+  const { seriesId, books, getProgress } = jasonDresdenFixture()
+  const activity = applySeriesPlay(emptyActivity(), {
+    libraryId: 'lib',
+    seriesIds: [seriesId],
+    libraryItemId: 'df-18',
+    playedAt: 1_700_000_000_000
+  })
+  const merged = await mergeContinueSeriesIntoShelves([], {
+    libraryId: 'lib',
+    activity,
+    onlyShowLaterBooksInContinueSeries: false,
+    getProgress,
+    fetchSeriesBooks: async () => [],
+    fetchFallbackBook: async (id) => books.find((b) => b.id === id) || null
+  })
   const cs = merged.find((s) => s.id === 'continue-series')
-  assert.equal(cs.entities.length, 1)
   assert.equal(cs.entities[0].id, 'df-08')
 })
 
