@@ -1,0 +1,156 @@
+import { getSeriesSequenceOnBook, parseSequenceValue, sortBooksBySeriesSequence } from './seriesSequence.js'
+
+export function seriesIdFromShelfEntity(entity) {
+  if (entity?.series?.id) return entity.series.id
+  const list = entity?.media?.metadata?.series
+  if (!Array.isArray(list) || !list.length) return null
+  return list[0]?.id || null
+}
+
+function maxFinishedSequence(books, seriesId, getProgress) {
+  let max = null
+  for (const book of books) {
+    const progress = getProgress(book.id)
+    if (!progress?.isFinished) continue
+    const seq = parseSequenceValue(getSeriesSequenceOnBook(book, seriesId))
+    if (seq === null) continue
+    if (max === null || seq > max) max = seq
+  }
+  return max
+}
+
+export function findTargetBookInSeries(books, seriesId, getProgress, { onlyShowLaterBooksInContinueSeries = false } = {}) {
+  const withAudio = (books || []).filter((b) => b?.media?.numTracks > 0)
+  const sorted = sortBooksBySeriesSequence(withAudio, seriesId)
+  const maxFinished = onlyShowLaterBooksInContinueSeries ? maxFinishedSequence(sorted, seriesId, getProgress) : null
+
+  for (const book of sorted) {
+    const progress = getProgress(book.id)
+    if (progress?.isFinished) continue
+    if (maxFinished !== null) {
+      const seq = parseSequenceValue(getSeriesSequenceOnBook(book, seriesId))
+      if (seq === null || seq <= maxFinished) continue
+    }
+    return book
+  }
+  return null
+}
+
+export function bookToContinueSeriesEntity(book, seriesId) {
+  const meta = book.media?.metadata || {}
+  const seriesList = Array.isArray(meta.series) ? meta.series : []
+  const match = seriesList.find((s) => s?.id === seriesId) || { id: seriesId, name: meta.seriesName || '' }
+  return {
+    ...book,
+    media: {
+      ...book.media,
+      metadata: {
+        ...meta,
+        series: [{ id: match.id, name: match.name, sequence: match.sequence }]
+      }
+    }
+  }
+}
+
+function seriesLastUpdateFromBooks(books, seriesId, getProgress) {
+  let max = 0
+  for (const book of books) {
+    const p = getProgress(book.id)
+    if (!p?.lastUpdate) continue
+    if (p.lastUpdate > max) max = p.lastUpdate
+  }
+  return max
+}
+
+/**
+ * @param {object[]} shelves
+ * @param {object} options
+ * @param {string} options.libraryId
+ * @param {object} options.activity — continue series activity state
+ * @param {string[]} [options.hiddenSeriesIds]
+ * @param {boolean} [options.onlyShowLaterBooksInContinueSeries]
+ * @param {(libraryItemId: string) => object|null} options.getProgress
+ * @param {(libraryId: string, seriesId: string) => Promise<object[]|null>} options.fetchSeriesBooks
+ * @param {(serverLibraryItemId: string) => Promise<object|null>} [options.fetchFallbackBook]
+ */
+export async function mergeContinueSeriesIntoShelves(shelves, options) {
+  const {
+    libraryId,
+    activity,
+    hiddenSeriesIds = [],
+    onlyShowLaterBooksInContinueSeries = false,
+    getProgress,
+    fetchSeriesBooks: fetchBooks,
+    fetchFallbackBook
+  } = options
+
+  const hidden = new Set(hiddenSeriesIds)
+  const records = (activity?.byLibrary?.[libraryId] || []).filter((r) => r?.seriesId && !hidden.has(r.seriesId))
+  const activityBySeries = new Map(records.map((r) => [r.seriesId, r]))
+
+  const nextShelves = shelves.map((s) => ({ ...s, entities: [...(s.entities || [])] }))
+  let shelfIdx = nextShelves.findIndex((s) => s.id === 'continue-series')
+  if (shelfIdx < 0) {
+    nextShelves.unshift({
+      id: 'continue-series',
+      label: 'Continue Series',
+      labelStringKey: 'LabelContinueSeries',
+      type: 'book',
+      entities: []
+    })
+    shelfIdx = 0
+  }
+
+  const merged = new Map()
+
+  for (const entity of nextShelves[shelfIdx].entities || []) {
+    const seriesId = seriesIdFromShelfEntity(entity)
+    if (!seriesId || hidden.has(seriesId)) continue
+    const played = activityBySeries.get(seriesId)?.lastPlayedAt || 0
+    merged.set(seriesId, { entity, lastPlayedAt: played })
+  }
+
+  for (const record of records) {
+    const { seriesId, lastPlayedAt, lastLibraryItemId } = record
+    let books = await fetchBooks(libraryId, seriesId)
+    if (books === null) books = []
+
+    let target = books.length ? findTargetBookInSeries(books, seriesId, getProgress, { onlyShowLaterBooksInContinueSeries }) : null
+    if (!target && lastLibraryItemId && fetchFallbackBook) {
+      const fallback = await fetchFallbackBook(lastLibraryItemId)
+      if (fallback) target = fallback
+    }
+
+    if (!target) {
+      merged.delete(seriesId)
+      continue
+    }
+
+    const entity = bookToContinueSeriesEntity(target, seriesId)
+    const existing = merged.get(seriesId)
+    const sortTime = Math.max(lastPlayedAt, existing?.lastPlayedAt || 0)
+    merged.set(seriesId, { entity, lastPlayedAt: sortTime })
+  }
+
+  // Server-only rows without activity: keep but assign progress-based time for ordering
+  for (const [seriesId, row] of [...merged.entries()]) {
+    if (activityBySeries.has(seriesId)) continue
+    const books = await fetchBooks(libraryId, seriesId)
+    if (books?.length) {
+      const bump = seriesLastUpdateFromBooks(books, seriesId, getProgress)
+      if (bump > row.lastPlayedAt) row.lastPlayedAt = bump
+    }
+  }
+
+  const entities = [...merged.values()]
+    .sort((a, b) => b.lastPlayedAt - a.lastPlayedAt)
+    .map((row) => row.entity)
+
+  nextShelves[shelfIdx] = {
+    ...nextShelves[shelfIdx],
+    entities,
+    total: entities.length
+  }
+
+  return nextShelves
+}
