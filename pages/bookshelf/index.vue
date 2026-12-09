@@ -151,14 +151,16 @@ export default {
         const activity = await loadContinueSeriesActivity(Preferences)
         const hidden = this.user?.extraData?.seriesHideFromContinueListening || []
         const onlyShowLater = !!this.$store.getters['libraries/getCurrentLibrarySettings']?.onlyShowLaterBooksInContinueSeries
+        const allowOfflineFallback = !this.networkConnected
         return await mergeContinueSeriesIntoShelves(categories, {
           libraryId: this.currentLibraryId,
           activity,
           hiddenSeriesIds: hidden,
           onlyShowLaterBooksInContinueSeries: onlyShowLater,
+          allowOfflineFallback,
           getProgress: (id) => this.mergedMediaProgress(String(id).replace(/^local_/, '')),
           fetchSeriesBooks: (libraryId, seriesId) =>
-            fetchSeriesBooks((url) => this.$nativeHttp.get(url), (value) => this.$encode(value), libraryId, seriesId).then((books) => books || []),
+            fetchSeriesBooks((url) => this.$nativeHttp.get(url), (value) => this.$encode(value), libraryId, seriesId),
           fetchFallbackBook: async (serverLibraryItemId) => {
             const local = await this.$db.getLocalLibraryItem(`local_${serverLibraryItemId}`)
             if (local) {

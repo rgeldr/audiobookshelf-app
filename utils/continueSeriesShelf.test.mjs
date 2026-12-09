@@ -318,7 +318,7 @@ test('overlay inserts Dresden from activity alone when server personalized has n
     activity,
     onlyShowLaterBooksInContinueSeries: false,
     getProgress,
-    fetchSeriesBooks: async () => [],
+    fetchSeriesBooks: async () => books,
     fetchFallbackBook: async (id) => books.find((b) => b.id === id) || null
   })
   const cs = merged.find((s) => s.id === 'continue-series')
@@ -345,7 +345,106 @@ test('stale lastLibraryItemId is ignored when series fetch returns the full list
   assert.equal(merged.find((s) => s.id === 'continue-series').entities[0].id, 'df-08')
 })
 
-test('offline fallback uses last played book when series fetch is empty', async () => {
+test('online fetch failure does not fall back to stale lastLibraryItemId', async () => {
+  const { seriesId, books, getProgress } = jasonDresdenFixture()
+  const activity = applySeriesPlay(emptyActivity(), {
+    libraryId: 'lib',
+    seriesIds: [seriesId],
+    libraryItemId: 'df-18',
+    playedAt: 1
+  })
+  const merged = await mergeContinueSeriesIntoShelves([], {
+    libraryId: 'lib',
+    activity,
+    allowOfflineFallback: false,
+    onlyShowLaterBooksInContinueSeries: false,
+    getProgress,
+    fetchSeriesBooks: async () => null,
+    fetchFallbackBook: async (id) => books.find((b) => b.id === id) || null
+  })
+  assert.equal(merged.find((s) => s.id === 'continue-series'), undefined)
+})
+
+test('successful empty series list does not use lastLibraryItemId fallback', async () => {
+  const activity = applySeriesPlay(emptyActivity(), {
+    libraryId: 'lib',
+    seriesIds: ['series-s'],
+    libraryItemId: 'b9',
+    playedAt: 1
+  })
+  const merged = await mergeContinueSeriesIntoShelves([], {
+    libraryId: 'lib',
+    activity,
+    allowOfflineFallback: false,
+    getProgress: () => ({ isFinished: false }),
+    fetchSeriesBooks: async () => [],
+    fetchFallbackBook: async () => seriesBook('b9', '9', false)
+  })
+  assert.equal(merged.find((s) => s.id === 'continue-series'), undefined)
+})
+
+test('Jason online paths show book 8 and leave other shelves alone', async () => {
+  const { seriesId, books, getProgress } = jasonDresdenFixture()
+  assert.equal(books.length, 44)
+  const listening = { id: 'continue-listening', type: 'book', entities: [{ id: 'df-08', title: 'Proven Guilty' }] }
+  const recent = { id: 'recently-added', type: 'book', entities: [{ id: 'df-18' }] }
+  const activity = applySeriesPlay(emptyActivity(), {
+    libraryId: 'lib',
+    seriesIds: [seriesId],
+    libraryItemId: 'df-18',
+    playedAt: 50
+  })
+  const lines = []
+  const orig = console.error
+  console.error = (msg) => lines.push(String(msg))
+  try {
+    const merged = await mergeContinueSeriesIntoShelves([listening, recent], {
+      libraryId: 'lib',
+      activity,
+      allowOfflineFallback: false,
+      onlyShowLaterBooksInContinueSeries: false,
+      getProgress,
+      fetchSeriesBooks: async () => books,
+      fetchFallbackBook: async () => {
+        throw new Error('fallback must not run online')
+      }
+    })
+    assert.deepEqual(
+      merged.map((s) => s.id),
+      ['continue-listening', 'continue-series', 'recently-added']
+    )
+    assert.equal(merged[0].entities[0].id, 'df-08')
+    assert.equal(merged[1].entities[0].id, 'df-08')
+    assert.equal(merged[2].entities[0].id, 'df-18')
+    const line = lines.find((l) => l.includes('[continue-series] merge') && l.includes(seriesId))
+    assert.match(line, /fetchN=44/)
+    assert.match(line, /usedFallback=false/)
+    assert.match(line, /target=df-08/)
+    assert.match(line, /activityItem=df-18/)
+    assert.match(line, /fetch=ok/)
+  } finally {
+    console.error = orig
+  }
+})
+
+test('a failed fetch keeps an existing server continue-series card', async () => {
+  const serverEntity = {
+    id: 'keep-me',
+    series: { id: 'series-s', name: 'S', sequence: '2' },
+    media: { numTracks: 1, metadata: { series: [{ id: 'series-s', sequence: '2' }] } }
+  }
+  const merged = await mergeContinueSeriesIntoShelves([{ id: 'continue-series', type: 'book', entities: [serverEntity] }], {
+    libraryId: 'lib',
+    activity: emptyActivity(),
+    allowOfflineFallback: false,
+    getProgress: () => ({ isFinished: false }),
+    fetchSeriesBooks: async () => null,
+    fetchFallbackBook: async () => seriesBook('other', '9', false)
+  })
+  assert.equal(merged.find((s) => s.id === 'continue-series').entities[0].id, 'keep-me')
+})
+
+test('offline fallback uses last played book when series fetch fails', async () => {
   const fallback = seriesBook('b9', '9', false)
   const activity = applySeriesPlay(emptyActivity(), {
     libraryId: 'lib',
@@ -356,8 +455,9 @@ test('offline fallback uses last played book when series fetch is empty', async 
   const merged = await mergeContinueSeriesIntoShelves([], {
     libraryId: 'lib',
     activity,
+    allowOfflineFallback: true,
     getProgress: () => ({ isFinished: false }),
-    fetchSeriesBooks: async () => [],
+    fetchSeriesBooks: async () => null,
     fetchFallbackBook: async (id) => (id === 'b9' ? fallback : null)
   })
   assert.equal(merged.find((s) => s.id === 'continue-series').entities[0].id, 'b9')
