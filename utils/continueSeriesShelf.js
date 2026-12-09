@@ -62,8 +62,8 @@ function seriesLastUpdateFromBooks(books, seriesId, getProgress) {
   return max
 }
 
-export function logContinueSeriesMergeLine({ libraryId, seriesId, activityItem, fetchN, usedFallback, target }) {
-  const line = `[continue-series] merge lib=${libraryId} series=${seriesId} activityItem=${activityItem || ''} fetchN=${fetchN} usedFallback=${usedFallback} target=${target || 'null'}`
+export function logContinueSeriesMergeLine({ libraryId, seriesId, activityItem, fetchN, usedFallback, target, fetchStatus }) {
+  const line = `[continue-series] merge lib=${libraryId} series=${seriesId} activityItem=${activityItem || ''} fetchN=${fetchN} usedFallback=${usedFallback} target=${target || 'null'} fetch=${fetchStatus || ''}`
   console.error(line)
   return line
 }
@@ -84,17 +84,17 @@ export async function pickContinueSeriesTarget(books, ctx) {
   if (books === null) {
     if (allowOfflineFallback && lastLibraryItemId && fetchFallbackBook) {
       const target = await fetchFallbackBook(lastLibraryItemId)
-      return { target, fetchN: 0, usedFallback: !!target }
+      return { target, fetchN: 0, usedFallback: !!target, fetchStatus: 'fail' }
     }
-    return { target: null, fetchN: 0, usedFallback: false }
+    return { target: null, fetchN: 0, usedFallback: false, fetchStatus: 'fail' }
   }
 
   if (books.length > 0) {
     const target = findTargetBookInSeries(books, seriesId, getProgress, { onlyShowLaterBooksInContinueSeries })
-    return { target, fetchN: books.length, usedFallback: false }
+    return { target, fetchN: books.length, usedFallback: false, fetchStatus: 'ok' }
   }
 
-  return { target: null, fetchN: 0, usedFallback: false }
+  return { target: null, fetchN: 0, usedFallback: false, fetchStatus: 'empty' }
 }
 
 /**
@@ -156,9 +156,9 @@ export async function mergeContinueSeriesIntoShelves(shelves, options) {
     merged.set(seriesId, { entity, lastPlayedAt: played })
   }
 
-  async function applyTargetForSeries(seriesId, lastLibraryItemId, sortTimeBase) {
+  async function applyTargetForSeries(seriesId, lastLibraryItemId, sortTimeBase, { bumpFromProgress }) {
     const books = await fetchBooks(libraryId, seriesId)
-    const { target, fetchN, usedFallback } = await pickContinueSeriesTarget(books, {
+    const { target, fetchN, usedFallback, fetchStatus } = await pickContinueSeriesTarget(books, {
       ...pickCtx,
       seriesId,
       lastLibraryItemId
@@ -170,35 +170,34 @@ export async function mergeContinueSeriesIntoShelves(shelves, options) {
       activityItem: lastLibraryItemId,
       fetchN,
       usedFallback,
-      target: target?.id || null
+      target: target?.id || null,
+      fetchStatus
     })
 
     if (!target) {
+      if (fetchStatus === 'fail' && merged.has(seriesId)) return
       merged.delete(seriesId)
       return
     }
 
     const entity = bookToContinueSeriesEntity(target, seriesId)
     const existing = merged.get(seriesId)
-    const sortTime = Math.max(sortTimeBase, existing?.lastPlayedAt || 0)
-    if (books?.length) {
+    let sortTime = Math.max(sortTimeBase, existing?.lastPlayedAt || 0)
+    if (bumpFromProgress && books?.length) {
       const bump = seriesLastUpdateFromBooks(books, seriesId, getProgress)
-      if (bump > sortTime) {
-        merged.set(seriesId, { entity, lastPlayedAt: bump })
-        return
-      }
+      if (bump > sortTime) sortTime = bump
     }
     merged.set(seriesId, { entity, lastPlayedAt: sortTime })
   }
 
   for (const record of records) {
     const { seriesId, lastPlayedAt, lastLibraryItemId } = record
-    await applyTargetForSeries(seriesId, lastLibraryItemId, lastPlayedAt)
+    await applyTargetForSeries(seriesId, lastLibraryItemId, lastPlayedAt, { bumpFromProgress: false })
   }
 
   for (const [seriesId, row] of [...merged.entries()]) {
     if (activityBySeries.has(seriesId)) continue
-    await applyTargetForSeries(seriesId, row.entity?.id || null, row.lastPlayedAt || 0)
+    await applyTargetForSeries(seriesId, null, row.lastPlayedAt || 0, { bumpFromProgress: true })
   }
 
   const entities = [...merged.values()]
