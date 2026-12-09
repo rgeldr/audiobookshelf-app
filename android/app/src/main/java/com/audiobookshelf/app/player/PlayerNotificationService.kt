@@ -518,6 +518,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     }
 
     val previousMediaItemId = currentPlaybackSession?.mediaItemId
+    mediaProgressSyncer.prepareForPlayerSessionChange(playbackSession)
     currentPlaybackSession = playbackSession
     ContinueSeriesActivity.recordFromPlaybackSession(ctx, playbackSession)
     when (
@@ -960,12 +961,10 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
         }
       }
     }
-    // finished() returns without its callback when the listening timer is not running.
-    if (mediaProgressSyncer.listeningTimerRunning) {
-      mediaProgressSyncer.finished { startNext() }
-    } else {
-      startNext()
-    }
+    scheduleAutoAdvanceAfterCompletion(
+            onFinishedSync = { done -> mediaProgressSyncer.finished(done) },
+            onAdvance = { startNext() }
+    )
   }
 
   private fun startQueuedPlayback(entry: PlaybackQueueEntry, generation: Int) {

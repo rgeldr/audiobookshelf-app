@@ -1,5 +1,7 @@
 package com.audiobookshelf.app.media
 
+import com.audiobookshelf.app.data.PlaybackSession
+
 enum class PlaybackContinuation {
   KeepPlaying
 }
@@ -59,3 +61,34 @@ fun latestProgress(current: ProgressMark?, update: ProgressMark): ProgressMark {
 fun shouldShowSyncNotice(now: Long, lastShownAt: Long): Boolean {
   return lastShownAt <= 0L || now - lastShownAt >= SYNC_NOTICE_INTERVAL_MS
 }
+
+/** Progress sync must never combine one session's server id/libraryItem with another item's player position. */
+fun playbackSessionMediaItemKey(session: PlaybackSession?): String {
+  if (session == null) return ""
+  if (!session.episodeId.isNullOrEmpty() && !session.libraryItemId.isNullOrEmpty()) {
+    return "${session.libraryItemId}-${session.episodeId}"
+  }
+  return session.libraryItemId?.takeIf { it.isNotEmpty() }
+          ?: session.localLibraryItemId.takeIf { it.isNotEmpty() }
+          ?: session.mediaItemId
+}
+
+fun playbackSessionsReferToSameItem(
+        syncerSession: PlaybackSession?,
+        playerSession: PlaybackSession?
+): Boolean {
+  if (syncerSession == null || playerSession == null) return syncerSession == playerSession
+  val a = playbackSessionMediaItemKey(syncerSession)
+  val b = playbackSessionMediaItemKey(playerSession)
+  return a.isNotEmpty() && a == b
+}
+
+fun shouldSkipProgressSyncDueToItemMismatch(
+        syncerSession: PlaybackSession?,
+        playerSession: PlaybackSession?
+): Boolean = !playbackSessionsReferToSameItem(syncerSession, playerSession)
+
+fun shouldSendSavedProgressForCurrentPlayer(
+        session: PlaybackSession,
+        playerSession: PlaybackSession?
+): Boolean = playbackSessionsReferToSameItem(session, playerSession)
