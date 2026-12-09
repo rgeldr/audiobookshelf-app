@@ -1,146 +1,140 @@
 # Plan: Continue Series shows wrong book (Dresden #8 vs #18)
 
 **Status:** Plan / failing tests only — **no fix implemented** in this PR.  
-**Reported:** 2025-12-09 (Jason, device home shelf)  
-**Related:** PRs #20 / #21 (`continue-series-any-play` overlay on `master`)
+**Reported:** 2025-12-09 (Jason, Android home shelf)  
+**Related:** PRs #20 / #21 (Continue Series overlay on `master`)
 
 ---
 
-## 1. Observed behavior (updated)
+## 1. Observed behavior
 
 | Shelf | Shown |
 | --- | --- |
-| Continue Listening | *Dresden Files 08 – Proven Guilty* (in progress, progress bar) |
-| Continue Series | *Twelve Months* (Dresden Files **book 18**) |
+| Continue Listening | *Dresden Files 08 – Proven Guilty* (in progress) |
+| Continue Series (phone) | *Twelve Months* (**book 18**) |
+| Continue Series (server web home) | **No** Dresden row (same `/api/libraries/:id/personalized`) |
 
-**Expected (#21):** Continue Series shows the **current unfinished book by series sequence** — **book 8**.
+**Expected (#21):** Show **book 8** (earliest unfinished by series sequence with Jason’s progress).
 
-**Jason-confirmed library facts (Dec 9):**
+**Jason-confirmed:**
 
-- **44** items in *The Dresden Files* on the server series page; sequences include fractional entries (`0.2` … `18.5`) and one non-numeric label (`Goodbye` ≈ 12.2).
-- **Green finished** progress roughly through **`7.2`** (some side stories had stale ~1% from auto-advance; may now be marked finished).
-- **Nothing after book 8** is marked finished (including **17** *Battle Ground* / *Peace Talks* and **18**).
-- **Book 8** is in progress (Continue Listening).
-- **`onlyShowLaterBooksInContinueSeries` (Skip earlier books in Continue Series): OFF** — rules out the `maxFinishedSequence` cutoff as the cause on Jason’s library.
-- **Mark finished when:** time remaining **&lt; 10 seconds** (server library setting).
+- 44 Dresden items on server series page; finished roughly through **7.2**; **nothing after 8** finished.
+- **`onlyShowLaterBooksInContinueSeries`:** OFF.
+- **Mark finished when:** &lt; 10 seconds remaining.
+- **Plausible:** brief play/open of **book 18** on phone recently (e.g. while updating covers).
 
----
-
-## 2. Root cause analysis (revised)
-
-### 2.1 What we can prove from code + Jason’s data
-
-**`findTargetBookInSeries()` is not wrong for this library when it runs.**
-
-With the full Jason sequence list, finished through `7.2`, book **8** in progress, `onlyShowLater: false`, and normal `getProgress` / `numTracks > 0`, unit test **`findTargetBookInSeries picks book 8 for Jason Dresden when onlyShowLater is off`** **passes**. So book **18** is **not** chosen by the target algorithm itself given correct inputs.
-
-The bug is **which code path runs** and **whether merge recomputes** the shelf card.
-
-### 2.2 Primary bug (proven): server row pass-through without activity recomputation
-
-**Where:** `utils/continueSeriesShelf.js` → `mergeContinueSeriesIntoShelves()`.
-
-**Mechanism:**
-
-1. Merge **copies** existing `continue-series` entities from personalized API into `merged` (lines 108–112).
-2. It **only** replaces a series row when there is a **`continueSeriesActivity` record** for `activity.byLibrary[libraryId]` + `seriesId` (lines 115–140).
-3. For series **without** a matching activity record, the **server entity is left unchanged** (lines 142–149 only adjust sort time; they do **not** call `findTargetBookInSeries`).
-
-**Evidence:** Failing test **`merge keeps server Twelve Months row when no activity record recomputes the series`** — server entity `df-18`, empty activity, full 44-book fetch available but **unused** for target selection → shelf still **`df-18`**. Expected after fix: **`df-08`**.
-
-**Why this matches “18” while `onlyShowLater` is off:** The UI shows whatever **library item id** the server attached to Continue Series (here *Twelve Months*), not the client-computed “first unfinished” book.
-
-**When would Jason hit this path?**
-
-- No `continueSeriesActivity` entry for this **`libraryId` + Dresden `seriesId`** (playback never recorded, cleared prefs, or **`libraryId` mismatch** on record vs home shelf — see §2.4).
-- Personalized response still includes a Continue Series row for Dresden pointing at **18** (see §2.5 — server vs in-progress tension).
-
-### 2.3 Secondary bug (proven): empty series fetch → `lastLibraryItemId` fallback bypasses target logic
-
-**Where:** same file, activity branch (lines 117–128).
-
-**Mechanism:**
-
-- If `fetchSeriesBooks` returns **`[]`** (failed request coerced to `[]` in `index.vue`: `books || []`), merge does **not** call `findTargetBookInSeries`.
-- It uses **`fetchFallbackBook(lastLibraryItemId)`** from the activity record.
-
-**Evidence:** Failing test **`merge uses stale lastLibraryItemId fallback when series fetch is empty`** — activity `lastLibraryItemId: df-18`, book **8** in progress in `getProgress`, empty fetch → shelf **`df-18`**. Expected after fix: still **`df-08`** (recompute from progress, or refetch, or don’t trust stale id).
-
-**Phone relevance:** `noteSeriesPlay` / native `recordContinueSeries` may not run on every book **8** session (resume widget, metadata resolve failure — `AudioPlayerContainer.vue` logs `[continue-series] Failed to record series play`). Progress still updates via **`MediaProgressSyncer`** (Continue Listening) while **`lastLibraryItemId`** remains an older play (**18**). Any series-list fetch failure then surfaces **18**.
-
-**Counter-evidence (happy path on phone):** Test **`merge recomputes to book 8 when activity matches and series fetch succeeds`** **passes** when activity points at `df-08` and fetch returns the full list.
-
-### 2.4 Candidates to validate on device (cannot prove from repo alone)
-
-| Candidate | Notes |
-| --- | --- |
-| **(b) Activity `libraryId` / `seriesId` mismatch** | Records keyed under `activity.byLibrary[libraryId]`. Wrong `libraryId` on `recordFromPlaybackSession` / Vue `resolveSeriesPlayMetadata` → no record for current library → **primary pass-through**. |
-| **(c) `getProgress` vs series page** | Merge uses **`mergedMediaProgress()`** (`index.vue`); series cards use **`getUserMediaProgress` only** (`LazyBookCard`). If local book **8** progress is newer locally but merge ever read server-only, finished flags could differ. Unlikely to skip **8–17** and land on **18** if Jason sees none after **8** finished on series page (server getter). |
-| **(d) `numTracks > 0` filter** | If series fetch omitted `numTracks` for many items, `findTargetBookInSeries` could return **`null`** (not **18**). With books present, **`null` deletes** the activity row — would not leave **18** unless server seed remained (primary path). Minified API is documented to include **`numTracks`**. |
-| **(e) Sort / `Goodbye` sequence** | `parseFloat('Goodbye')` → `null` (sorts last). Does not put **18** before **8**. |
-| **(f) Paging** | 44 items, `limit=100` — not truncated. |
-
-### 2.5 Server personalized vs Continue Listening (tension)
-
-Upstream `getContinueSeriesLibraryItems` **excludes** a series when **any** book has `isFinished = 0` and **`currentTime > 0`**. If book **8** is in **Continue Listening** from the **same** personalized fetch with **server** progress, Dresden **should not** appear on server Continue Series at all.
-
-If Jason still receives a server **continue-series** entity for Dresden at **18**, one of:
-
-1. **Server** does not treat book **8** as in-progress (`currentTime = 0` on server despite UI bar — stale sync / local-only bar; see `docs/plans/stale-progress-fix.md`).
-2. **Server** lists the series with **books 8–17 finished in DB** while series UI disagrees (Jason reports no — verify DB / `mediaProgress`).
-3. **Client** shows a **stale** shelf (home `fetchCategories` 5s throttle) — operational, not covered by unit tests.
-
-**If (1) + no activity:** **primary pass-through** explains **18** without contradicting finished-through-7.2.
-
-### 2.6 Ruled out
-
-| Former hypothesis | Verdict |
-| --- | --- |
-| **`onlyShowLaterBooksInContinueSeries`** | **OFF** on Jason’s server — not the cause for this report. Keep **in-progress-first** behavior in fix when setting is **on** (see §3). |
+**Conclusion:** The phone card is almost certainly from the **client overlay** (`continueSeriesActivity`), **not** a personalized server row. Upstream excludes this series while book 8 is in progress on the server, matching the web UI.
 
 ---
 
-## 3. Proposed fix (implementation PR — after go-ahead)
+## 2. Why book 18 appears even though `findTargetBookInSeries` would pick 8
 
-### 3.1 Recompute **every** Continue Series row after `fetchSeriesBooks`
+### 2.1 The algorithm is correct when it runs
 
-For each `seriesId` present in the merged shelf (server seed **or** activity):
+With Jason’s sequence list, finished through **7.2**, book **8** in progress, `onlyShowLater: false`, unit test **`findTargetBookInSeries picks book 8 for Jason Dresden when onlyShowLater is off`** **passes**.
 
-1. `fetchSeriesBooks(libraryId, seriesId)`
-2. `target = findTargetBookInSeries(..., { onlyShowLaterBooksInContinueSeries })`
-3. If `target` → `bookToContinueSeriesEntity(target)`; else **remove** series from shelf
+So **18** is not “sequence math picked the wrong volume” under normal inputs.
 
-Stops server **18** from surviving when client logic would pick **8**.
+### 2.2 The merge branch that chooses the card (critical)
 
-### 3.2 In-progress-first inside `findTargetBookInSeries` (still valuable when `onlyShowLater` is on)
+In `mergeContinueSeriesIntoShelves`, each **activity record** does:
 
-Before the `onlyShowLater` cutoff, return the **earliest unfinished** book with **`progress > 0`**. Aligns with #21 when the setting is enabled elsewhere.
+```text
+books = await fetchSeriesBooks(...)
+if (books === null) books = []
 
-### 3.3 Empty fetch / fallback
+if (books.length > 0) {
+  target = findTargetBookInSeries(books, seriesId, getProgress, …)  // → 8 for Jason
+  if (!target) { remove series; continue }
+} else if (lastLibraryItemId && fetchFallbackBook) {
+  target = await fetchFallbackBook(lastLibraryItemId)   // → whatever was last *recorded*, e.g. 18
+}
+```
 
-Prefer **not** showing a wrong volume:
-
-- Retry fetch; or
-- If fetch empty, derive target from **in-progress** entries in `getProgress` for known ids (last played item metadata), not blind `lastLibraryItemId`; or
-- Drop row until online (existing offline fallback only when intentional).
-
-### 3.4 Activity recording hardening (optional same PR)
-
-- Log / ensure `recordContinueSeries` on **resume** of book **8**, not only cold start.
-- Align `libraryId` with `currentLibraryId` when recording.
-
----
-
-## 4. Test plan (TDD)
-
-File: `utils/continueSeriesShelf.test.mjs` — fixture **`jasonDresdenFixture()`** (44 sequences per server list).
-
-| Test | Status today | Role |
+| `books.length` after fetch | What sets the shown book | `lastLibraryItemId` used for display? |
 | --- | --- | --- |
-| `findTargetBookInSeries picks book 8 for Jason Dresden when onlyShowLater is off` | **Pass** | Proves algorithm OK with Jason data |
-| `merge recomputes to book 8 when activity matches and series fetch succeeds` | **Pass** | Happy path when overlay runs |
-| `merge keeps server Twelve Months row when no activity record recomputes the series` | **Fail** (`df-18` vs `df-08`) | **Primary bug** |
-| `merge uses stale lastLibraryItemId fallback when series fetch is empty` | **Fail** | **Secondary bug** |
+| **&gt; 0** | **`findTargetBookInSeries`** (sequence + `getProgress`) | **No** — only `findTarget` matters |
+| **0** | **`fetchFallbackBook(lastLibraryItemId)`** | **Yes** — stale **18** shows as *Twelve Months* |
+| **&gt; 0** but `findTarget` returns `null` | Series **removed** | No fallback (different from empty fetch) |
+
+**Jason scenario (most likely):** `continueSeriesActivity` has Dresden with **`lastLibraryItemId` = book 18** (brief play). At merge time **`fetchSeriesBooks` returns no books** (`null` → `[]` in `index.vue`, or `{ results: [] }`), so the code **never calls `findTargetBookInSeries`** and **`fetchFallbackBook(18)`** builds the shelf card.
+
+**Proof in tests:**
+
+- **Pass:** `stale lastLibraryItemId is ignored when series fetch returns the full list` — activity still says **18**, fetch returns 44 books → shelf **8**.
+- **Fail:** `overlay inserts Dresden from activity alone when server personalized has no row` — activity **18**, fetch `[]` → shelf wrongly **18** (expected **8**).
+
+Empty fetch on the phone can come from: offline / local-only shelf path, HTTP error (`fetchSeriesBooks` returns `null`), bad filter encoding for `seriesId`, wrong `libraryId`, timeout, or empty API page. Personalized can still succeed while per-series `GET …/items?filter=series.…` fails or returns zero rows.
+
+### 2.3 Alternate path (if fetch usually succeeds on device)
+
+If **`fetchSeriesBooks` reliably returns 44 books** on Jason’s phone, stale `lastLibraryItemId` **alone** does **not** explain **18**; look at **`getProgress`** marking books **8–17** as `isFinished` (server `user.mediaProgress` vs what series UI shows) or **`numTracks > 0`** dropping all but **18**. Less likely given Jason’s finished flags; use debug line below to see `fetchN` and `targetId`.
+
+### 2.4 No “cached home” overlay without play
+
+The overlay **only** adds series from **`continueSeriesActivity` records** (`for (const record of records)`). There is **no** path that promotes Continue Listening or cached personalized entities into Continue Series without a stored play record.
+
+---
+
+## 3. Stale `lastLibraryItemId = 18` — recording paths
+
+Activity stores **`lastLibraryItemId`** (last **recorded** play), not “currently in progress”.
+
+### 3.1 Writes `continueSeriesActivity`
+
+| Path | When | Notes |
+| --- | --- | --- |
+| **`AudioPlayerContainer.playLibraryItem`** | Start of each in-app **`play-item`** emit | **`noteSeriesPlayFromPayload`** — Android: **`AbsAudioPlayer.recordContinueSeries`**; else **`recordSeriesPlay(Preferences)`**. Needs series metadata (payload or `GET /api/items/:id`). **Not called on pause/resume.** |
+| **`PlayerNotificationService.preparePlayer`** | Every native session open | **`ContinueSeriesActivity.recordFromPlaybackSession`** — includes **auto-advance** (`startQueuedPlayback` → `preparePlayer` for book **9**, not **18**, when queue follows series order). |
+| **Android `recordContinueSeries` plugin** | Called from Vue on Android only | Same Preferences key as Kotlin. |
+
+### 3.2 Often does **not** update activity when listening to **08**
+
+| Action | Updates `lastLibraryItemId` to **08**? |
+| --- | --- |
+| New play **08** via home/series card → `playLibraryItem` | **Yes** |
+| New play **08** via native `preparePlayer` (stream/local open) | **Yes** |
+| **Resume** / unpause same session (widget, notification, Android Auto) | **Usually no** (no `playLibraryItem`, no new `preparePlayer`) |
+| Progress sync while on **08** | **No** (sync does not touch `continueSeriesActivity`) |
+
+So: brief **`play-item` on 18** (cover work) sets **`lastLibraryItemId = 18`**. Later **listening on 08** via Continue Listening **resume** can leave activity at **18** indefinitely. That is **harmless for the shelf only if** merge uses **`findTargetBookInSeries`** (successful series fetch). It becomes **visible** when merge hits the **empty-fetch** branch.
+
+---
+
+## 4. Root cause (revised, for Jason’s case)
+
+| Priority | Cause | Evidence |
+| --- | --- | --- |
+| **Most likely** | **Empty series fetch** + **`fetchFallbackBook(lastLibraryItemId)`** with stale **18** | Code branch §2.2; failing overlay test; server has **no** Dresden row (overlay-only); plausible brief play **18** |
+| **Contributing** | **Activity not refreshed** on resume/widget/auto paths while **08** plays | §3.2; stale-progress plan (progress without activity update) |
+| **Unlikely now** | Server row pass-through | Web + phone personalized omit Dresden |
+| **Ruled out** | `onlyShowLaterBooksInContinueSeries` | OFF on server |
+
+---
+
+## 5. Proposed fix (after go-ahead — not in this PR)
+
+**Principle:** The Continue Series card must **always** come from **`findTargetBookInSeries`** (series order + merged progress) whenever a series list can be loaded. **`lastLibraryItemId`** is **only** for **offline cover fallback** when the list truly cannot be loaded.
+
+1. **Stop using `lastLibraryItemId` as the online target** when `books.length === 0` if the app is online — retry fetch, or derive from `getProgress` over known ids, or omit the row until fetch works.
+2. **When `books.length > 0`:** keep using `findTargetBookInSeries` (already correct for Jason data).
+3. **Optional defense:** If a server `continue-series` entity ever appears, still recompute via `findTarget` (low priority for this bug).
+4. **Optional:** In-progress-first inside `findTarget` when `onlyShowLater` is on (other libraries).
+5. **Recording (nice-to-have):** Refresh activity on native resume of an in-progress book, or stop treating fallback as equivalent to target selection.
+
+---
+
+## 6. Tests (TDD on PR #28)
+
+Fixture: **`jasonDresdenFixture()`** (44 sequences).
+
+| Test | Today | Meaning |
+| --- | --- | --- |
+| `findTargetBookInSeries picks book 8…` | Pass | Sequence + progress logic OK |
+| `stale lastLibraryItemId is ignored when series fetch returns the full list` | Pass | Stale **18** alone is **not** enough |
+| `merge recomputes to book 8 when activity matches and series fetch succeeds` | Pass | Happy path |
+| `overlay inserts Dresden from activity alone…` | **Fail** | Empty fetch + stale **18** → wrong card (Jason-shaped) |
+| `merge keeps server Twelve Months row when no activity…` | **Fail** | Defense-in-depth if server ever sends a row |
 
 ```bash
 npm test
@@ -148,43 +142,39 @@ npm test
 
 ---
 
-## 5. Success criteria
+## 7. Debug log — one line per series (implementation PR; Jason can use now if patched)
 
-- [ ] Both failing merge tests **pass**; existing continue-series tests stay green.
-- [ ] Manual: Dresden with **onlyShowLater off**, book **8** in progress → Continue Series **8**.
-- [ ] Surgical changes in `mergeContinueSeriesIntoShelves` (+ optional `findTargetBookInSeries` in-progress-first).
-
----
-
-## 6. Jason — server / data checks
-
-1. **Preferences `continueSeriesActivity`** on phone — does Dresden `seriesId` appear under the **current library** with `lastLibraryItemId` = book **8** or **18**? (Capacitor / Android `CapacitorStorage`.)
-2. **Server `mediaProgress` for book 8** — `currentTime > 0`? If **0**, server may still emit Continue Series at **18** while local playback shows Continue Listening.
-3. **`mediaProgress.isFinished` for books 9–17** on server (API or web) — should be **false**; if **true**, server first-unfinished logic would approach **18** (contradicts series UI — worth resolving).
-4. **Stale ~1% rows** on side stories — with **&lt; 10s** finish rule, near-end listens may flip `isFinished`; mark-finished cleanup (PR #27 area).
-5. **`onlyShowLaterBooksInContinueSeries`** — confirmed **off**; no action needed for this bug.
-
----
-
-## 7. Debug output to settle phone path (if still ambiguous)
-
-Add temporary logging in `mergeContinueSeriesIntoShelves` (implementation PR) or inspect via WebView/chromium log:
+Log from `mergeContinueSeriesIntoShelves` (visible in **adb logcat** with WebView/chromium or a native forward):
 
 ```text
-[continue-series merge] libraryId=<id> seriesId=<id> hasActivity=<bool>
-  serverEntityId=<id> lastLibraryItemId=<id>
-  fetchCount=<n> withAudio=<n> findTargetId=<id|null>
-  onlyShowLater=<bool>
+[continue-series] merge lib=<libraryId> series=<seriesId> activityItem=<lastLibraryItemId> fetchN=<books.length> target=<target.id|null> usedFallback=<true|false>
 ```
 
-**Interpretation:**
+**How to capture:**
 
-- `hasActivity=false` + `serverEntityId=df-18` → **primary pass-through**.
-- `hasActivity=true` + `fetchCount=0` + shelf `df-18` → **fallback / stale lastLibraryItemId**.
-- `hasActivity=true` + `fetchCount=44` + `findTargetId=df-08` but UI `18` → stale home shelf / wrong library — not merge logic on that fetch.
+```bash
+adb logcat | grep -E 'continue-series|Continue Series merge'
+```
+
+(`index.vue` already logs `[categories]` on fetch failures — correlate timestamps.)
+
+**Interpretation for Jason:**
+
+- `fetchN=0` `usedFallback=true` `activityItem=<18>` → **empty fetch + stale record** (primary hypothesis).
+- `fetchN=44` `target=df-08` but UI shows **18** → stale **home shelves** (5s throttle), wrong library, or UI bug — not merge output for that fetch.
+- `fetchN=44` `target=df-18` → inspect **`getProgress`** / `isFinished` on server for books **8–17**.
 
 ---
 
-## 8. Review
+## 8. Jason — what to check
 
-- `/review-bugbot`: not available in this Cloud Agent session; **manual review** on PR #28 (failing tests match code paths above).
+1. **`continueSeriesActivity` in CapacitorStorage** — Dresden entry: `lastLibraryItemId` **18** vs **8**? Under correct **`libraryId`**?
+2. **After opening home online** — does log show `fetchN=0` or `fetchN≈44` for Dresden? (needs debug line or temporary logging PR.)
+3. **How you usually continue book 8** — tap Continue Listening (**resume**) vs full **play** from series page (resume may leave activity at **18**).
+4. Brief **18** play is enough to set activity; **resume on 08** does not clear it unless a **new play** path runs.
+
+---
+
+## 9. Review
+
+`/review-bugbot`: not available; manual review on PR #28.

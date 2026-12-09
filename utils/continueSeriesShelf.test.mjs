@@ -305,7 +305,7 @@ test('merge recomputes to book 8 when activity matches and series fetch succeeds
   assert.equal(merged.find((s) => s.id === 'continue-series').entities[0].id, 'df-08')
 })
 
-test('merge uses stale lastLibraryItemId fallback when series fetch is empty', async () => {
+test('overlay inserts Dresden from activity alone when server personalized has no row', async () => {
   const { seriesId, books, getProgress } = jasonDresdenFixture()
   const activity = applySeriesPlay(emptyActivity(), {
     libraryId: 'lib',
@@ -322,7 +322,27 @@ test('merge uses stale lastLibraryItemId fallback when series fetch is empty', a
     fetchFallbackBook: async (id) => books.find((b) => b.id === id) || null
   })
   const cs = merged.find((s) => s.id === 'continue-series')
+  assert.ok(cs, 'overlay must create continue-series shelf from activity')
   assert.equal(cs.entities[0].id, 'df-08')
+})
+
+test('stale lastLibraryItemId is ignored when series fetch returns the full list', async () => {
+  const { seriesId, books, getProgress } = jasonDresdenFixture()
+  const activity = applySeriesPlay(emptyActivity(), {
+    libraryId: 'lib',
+    seriesIds: [seriesId],
+    libraryItemId: 'df-18',
+    playedAt: 1_700_000_000_000
+  })
+  const merged = await mergeContinueSeriesIntoShelves([], {
+    libraryId: 'lib',
+    activity,
+    onlyShowLaterBooksInContinueSeries: false,
+    getProgress,
+    fetchSeriesBooks: async () => books,
+    fetchFallbackBook: async () => null
+  })
+  assert.equal(merged.find((s) => s.id === 'continue-series').entities[0].id, 'df-08')
 })
 
 test('offline fallback uses last played book when series fetch is empty', async () => {
