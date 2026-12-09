@@ -52,9 +52,6 @@
     "tailwindcss": "^3.4.1"
   },
   "overrides": {
-    "cross-spawn": "^7.1.0",
-    "sucrase": {
-      "glob": "^11.0.3"
-    }
+    "cross-spawn": "^7.1.0"
   }
 }
