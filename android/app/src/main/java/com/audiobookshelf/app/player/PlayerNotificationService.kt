@@ -517,7 +517,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
     if (playbackSession.mediaPlayer == PLAYER_CAST) {
       // If cast-player is the first player to be used
-      mediaSessionConnector.setPlayer(mediaSessionPlayerFor(castPlayer!!))
+      mediaSessionConnector.setPlayer(castPlayer?.let { mediaSessionPlayerFor(it) })
       playerNotificationManager.setPlayer(castPlayer)
     }
 
@@ -1088,7 +1088,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     currentPlayer =
             if (useCastPlayer) {
               Log.d(tag, "switchToPlayer: Using Cast Player " + castPlayer?.deviceInfo)
-              mediaSessionConnector.setPlayer(mediaSessionPlayerFor(castPlayer!!))
+              mediaSessionConnector.setPlayer(castPlayer?.let { mediaSessionPlayerFor(it) })
               playerNotificationManager.setPlayer(castPlayer)
               setMediaSessionToCastVolume()
               castPlayer as CastPlayer
@@ -1641,14 +1641,10 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
   fun seekPlayer(time: Long) {
     ResumePauseClock.markUserSeek()
-    var timeToSeek = time
+    var timeToSeek = clampBookSeekMs(time, getDuration())
     Log.d(tag, "seekPlayer mediaCount = ${currentPlayer.mediaItemCount} | $timeToSeek")
-    if (timeToSeek < 0) {
-      Log.w(tag, "seekPlayer invalid time $timeToSeek - setting to 0")
-      timeToSeek = 0L
-    } else if (timeToSeek > getDuration()) {
-      Log.w(tag, "seekPlayer invalid time $timeToSeek - setting to MAX - 2000")
-      timeToSeek = getDuration() - 2000L
+    if (timeToSeek != time) {
+      Log.w(tag, "seekPlayer invalid time $time - clamped to $timeToSeek")
     }
 
     if (currentPlayer.mediaItemCount > 1) {

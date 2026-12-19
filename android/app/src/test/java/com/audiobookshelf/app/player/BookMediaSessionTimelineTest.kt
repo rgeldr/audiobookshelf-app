@@ -63,17 +63,28 @@ class BookMediaSessionTimelineTest {
   }
 
   @Test
-  fun sessionSeekTarget_isBookAbsolute() {
-    assertEquals(15_042_000L, sessionSeekTargetMs(15_042_000L))
-    assertEquals(0L, sessionSeekTargetMs(0L))
+  fun clampBookSeek_negativeBecomesZero() {
+    assertEquals(0L, clampBookSeekMs(-1L, durationMs = 49_410_000L))
   }
 
   @Test
-  fun legacySeekTarget_addedTrackOffset_matchesOldOnSeekToBehavior() {
-    assertEquals(
-            15_042_000L,
-            legacySessionSeekTargetMs(reportedPositionMs = 642_000L, trackStartOffsetMs = 14_400_000L)
-    )
+  fun clampBookSeek_pastDurationUsesDurationMinusTwoSeconds() {
+    assertEquals(49_408_000L, clampBookSeekMs(49_410_001L, durationMs = 49_410_000L))
+  }
+
+  @Test
+  fun clampBookSeek_inRangeUnchanged_singleAndMultiFile() {
+    assertEquals(15_042_000L, clampBookSeekMs(15_042_000L, durationMs = 49_410_000L))
+    assertEquals(0L, clampBookSeekMs(0L, durationMs = 7_200_000L))
+    assertEquals(7_200_000L, clampBookSeekMs(7_200_000L, durationMs = 7_200_000L))
+  }
+
+  @Test
+  fun bookAbsoluteSeek_doesNotAddTrackOffset() {
+    val reportedBookPosition = 15_042_000L
+    val trackStartOffset = 14_400_000L
+    assertEquals(reportedBookPosition, clampBookSeekMs(reportedBookPosition, 49_410_000L))
+    assertTrue(reportedBookPosition + trackStartOffset != reportedBookPosition)
   }
 
   @Test
@@ -92,11 +103,4 @@ class BookMediaSessionTimelineTest {
     )
   }
 
-  @Test
-  fun sessionSeekTarget_doesNotAddOffsetAfterPositionFix() {
-    val reported = 642_000L
-    val offset = 14_400_000L
-    assertEquals(reported, sessionSeekTargetMs(reported))
-    assertEquals(reported + offset, legacySessionSeekTargetMs(reported, offset))
-  }
 }

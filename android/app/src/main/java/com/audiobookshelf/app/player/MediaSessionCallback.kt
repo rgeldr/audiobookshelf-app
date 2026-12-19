@@ -85,7 +85,7 @@ class MediaSessionCallback(var playerNotificationService:PlayerNotificationServi
   }
 
   override fun onSeekTo(pos: Long) {
-    playerNotificationService.seekPlayer(sessionSeekTargetMs(pos))
+    playerNotificationService.seekPlayer(pos)
   }
 
   private fun onChangeSpeed() {

@@ -35,12 +35,17 @@ fun mediaSessionDurationMs(windowDurationMs: Long, bookDurationMs: Long, mediaIt
   }
 }
 
-/** Seek target for [MediaSessionCallback.onSeekTo] when session position is book-absolute. */
-fun sessionSeekTargetMs(reportedPositionMs: Long): Long = reportedPositionMs
-
-/** Previous onSeekTo behavior: offset + reported position (track-local reported position). */
-fun legacySessionSeekTargetMs(reportedPositionMs: Long, trackStartOffsetMs: Long): Long =
-        reportedPositionMs + trackStartOffsetMs
+/**
+ * Clamp a book-absolute seek the same way [PlayerNotificationService.seekPlayer] does.
+ * Negative times become 0. Times past duration become duration - 2000 ms.
+ */
+fun clampBookSeekMs(timeMs: Long, durationMs: Long): Long {
+  return when {
+    timeMs < 0L -> 0L
+    timeMs > durationMs -> durationMs - 2000L
+    else -> timeMs
+  }
+}
 
 /** Wrap [realPlayer] for [MediaSessionConnector]; keeps [realPlayer] as the playback engine. */
 fun wrapPlayerForMediaSession(
