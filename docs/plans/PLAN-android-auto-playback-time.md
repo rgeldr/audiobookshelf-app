@@ -1,6 +1,8 @@
 # Plan: Android Auto listen-time shows track progress on a book-length timeline
 
-**Status:** Plan only — no production code in this PR. Implementation waits for Jason’s go-ahead (reply **Defaults** to accept recommended options below).
+**Status:** Plan merged as the design source; implementation is on stacked PR `cursor/android-auto-playback-time-impl-32b7` (stacked on this docs PR).
+
+**Decisions (Jason, 2026-12-19):** Jason replied **Default** — all seven open recommendations below are **accepted** (book-relative session timeline, `ForwardingPlayer` on the connector only, multi-file podcasts included, book-relative buffered position, Exo first without blocking on Cast, book-absolute `onSeekTo` in the same PR as the position fix, no wrapper `seekTo` override).
 
 **Repo:** `rgeldr/audiobookshelf-app` (fork of `advplyr/audiobookshelf-app`). **Scope:** Android native playback surfaces that read `MediaSessionCompat` / ExoPlayer 2.18.7 (`PlayerNotificationService`, `MediaSessionConnector`, `MediaSessionCallback`).
 
@@ -397,7 +399,7 @@ No second code path if both read the media session. Confirm on the lock screen a
 
 ---
 
-## Open design decisions (reply **Defaults** to accept all recommendations)
+## Open design decisions (locked — Jason accepted **Default**, 2026-12-19)
 
 1. **Timeline for media-session clients.** Publish book-relative elapsed time and keep book-total duration for multi-file playback?  
    **Recommendation:** **Yes.** Matches the in-app player and the duration already published in metadata.
