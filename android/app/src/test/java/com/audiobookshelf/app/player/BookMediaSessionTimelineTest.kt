@@ -110,11 +110,11 @@ class BookMediaSessionTimelineTest {
 
   @Test
   fun trackStartOffsetMsForPlayer_zeroWithoutConsultingSessionForSingleOrEmptyPlaylist() {
-  val single = FakeTimelinePlayer(mediaItemCount = 1)
-  assertEquals(0L, trackStartOffsetMsForPlayer(single.player, session = null))
+    val single = FakeTimelinePlayer(mediaItemCount = 1)
+    assertEquals(0L, trackStartOffsetMsForPlayer(single.player, session = null))
 
-  val empty = FakeTimelinePlayer(mediaItemCount = 0)
-  assertEquals(0L, trackStartOffsetMsForPlayer(empty.player, session = null))
+    val empty = FakeTimelinePlayer(mediaItemCount = 0)
+    assertEquals(0L, trackStartOffsetMsForPlayer(empty.player, session = null))
   }
 
   @Test
