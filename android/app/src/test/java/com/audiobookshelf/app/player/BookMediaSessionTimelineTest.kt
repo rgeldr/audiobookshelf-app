@@ -184,4 +184,80 @@ class BookMediaSessionTimelineTest {
     assertEquals(7_200_000L, bookDurationMsForMediaSession(fake.player, session = null))
   }
 
+  @Test
+  fun bookDurationMsForMediaSession_multiTrackWithoutSessionMatchesServiceGetDuration() {
+    val fake = FakeTimelinePlayer(durationMs = 3_600_000L, mediaItemCount = 2)
+    assertEquals(0L, bookDurationMsForMediaSession(fake.player, session = null))
+  }
+
+  @Test
+  fun bookDurationMsForMediaSession_multiTrackUsesSessionTotal() {
+    val session = twoTrackSession()
+    val fake = FakeTimelinePlayer(durationMs = 3_600_000L, mediaItemCount = 2)
+    assertEquals(10_800_000L, bookDurationMsForMediaSession(fake.player, session))
+  }
+
+  @Test
+  fun trackStartOffsetMsForPlayer_multiTrackWithoutSessionIsZero() {
+    val fake = FakeTimelinePlayer(mediaItemCount = 2, currentMediaItemIndex = 1)
+    assertEquals(0L, trackStartOffsetMsForPlayer(fake.player, session = null))
+  }
+
+  private fun twoTrackSession(): PlaybackSession {
+    val metadata =
+            BookMetadata(
+                    "Book",
+                    null,
+                    null,
+                    null,
+                    mutableListOf(),
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    false,
+                    "Author",
+                    null,
+                    null,
+                    null,
+                    null
+            )
+    val tracks =
+            mutableListOf(
+                    AudioTrack(0, 0.0, 3600.0, "1", "file://1", "audio/mpeg", null, true, "f1", null),
+                    AudioTrack(1, 3600.0, 7200.0, "2", "file://2", "audio/mpeg", null, true, "f2", null)
+            )
+    tracks.forEachIndexed { index, track -> track.index = index }
+    val book = Book(metadata, null, emptyList(), null, emptyList(), tracks, null, null, null, null)
+    return PlaybackSession(
+            "session-1",
+            "user",
+            "li-1",
+            null,
+            "book",
+            metadata,
+            DeviceInfo("dev", "Google", "Pixel", 34, "0.14.2-beta"),
+            emptyList(),
+            "Title",
+            "Author",
+            null,
+            book.duration ?: 0.0,
+            0,
+            1L,
+            2L,
+            0L,
+            tracks,
+            0.0,
+            null,
+            null,
+            null,
+            null,
+            "https://server",
+            "exo-player"
+    )
+  }
+
 }

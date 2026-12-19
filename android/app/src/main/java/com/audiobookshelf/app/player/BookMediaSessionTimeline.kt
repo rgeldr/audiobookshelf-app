@@ -38,10 +38,6 @@ fun mediaSessionDurationMs(windowDurationMs: Long, bookDurationMs: Long, mediaIt
   }
 }
 
-/**
- * Clamp a book-absolute seek the same way [PlayerNotificationService.seekPlayer] does.
- * Negative times become 0. Times past duration become duration - 2000 ms.
- */
 /** Track offset for [player]'s current window; safe before [PlayerNotificationService.currentPlayer] is set. */
 fun trackStartOffsetMsForPlayer(player: Player, session: PlaybackSession?): Long {
   if (!useBookTimeline(player.mediaItemCount)) return 0L
@@ -51,9 +47,13 @@ fun trackStartOffsetMsForPlayer(player: Player, session: PlaybackSession?): Long
 /** Book duration for media session when [player] has a multi-file timeline. */
 fun bookDurationMsForMediaSession(player: Player, session: PlaybackSession?): Long {
   if (!useBookTimeline(player.mediaItemCount)) return player.duration
-  return session?.totalDurationMs ?: player.duration
+  return session?.totalDurationMs ?: 0L
 }
 
+/**
+ * Clamp a book-absolute seek the same way [PlayerNotificationService.seekPlayer] does.
+ * Negative times become 0. Times past duration become duration - 2000 ms.
+ */
 fun clampBookSeekMs(timeMs: Long, durationMs: Long): Long {
   return when {
     timeMs < 0L -> 0L
