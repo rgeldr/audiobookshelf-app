@@ -460,7 +460,11 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     // attach player to playerNotificationManager
     playerNotificationManager.setPlayer(mPlayer)
 
-    mediaSessionConnector.setPlayer(mPlayer)
+    mediaSessionConnector.setPlayer(mediaSessionPlayerFor(mPlayer))
+  }
+
+  private fun mediaSessionPlayerFor(realPlayer: Player): Player {
+    return wrapPlayerForMediaSession(realPlayer, ::getCurrentTrackStartOffsetMs, ::getDuration)
   }
 
   /*
@@ -513,7 +517,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
 
     if (playbackSession.mediaPlayer == PLAYER_CAST) {
       // If cast-player is the first player to be used
-      mediaSessionConnector.setPlayer(castPlayer)
+      mediaSessionConnector.setPlayer(mediaSessionPlayerFor(castPlayer!!))
       playerNotificationManager.setPlayer(castPlayer)
     }
 
@@ -1084,13 +1088,13 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     currentPlayer =
             if (useCastPlayer) {
               Log.d(tag, "switchToPlayer: Using Cast Player " + castPlayer?.deviceInfo)
-              mediaSessionConnector.setPlayer(castPlayer)
+              mediaSessionConnector.setPlayer(mediaSessionPlayerFor(castPlayer!!))
               playerNotificationManager.setPlayer(castPlayer)
               setMediaSessionToCastVolume()
               castPlayer as CastPlayer
             } else {
               Log.d(tag, "switchToPlayer: Using ExoPlayer")
-              mediaSessionConnector.setPlayer(mPlayer)
+              mediaSessionConnector.setPlayer(mediaSessionPlayerFor(mPlayer))
               playerNotificationManager.setPlayer(mPlayer)
               setMediaSessionToLocalVolume()
               mPlayer
@@ -1147,7 +1151,11 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
   }
 
   fun getCurrentTime(): Long {
-    return currentPlayer.currentPosition + getCurrentTrackStartOffsetMs()
+    return bookRelativePositionMs(
+            windowPositionMs = currentPlayer.currentPosition,
+            trackStartOffsetMs = getCurrentTrackStartOffsetMs(),
+            mediaItemCount = currentPlayer.mediaItemCount
+    )
   }
 
   fun getCurrentTimeSeconds(): Double {
@@ -1155,13 +1163,11 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
   }
 
   private fun getBufferedTime(): Long {
-    return if (currentPlayer.mediaItemCount > 1) {
-      val windowIndex = currentPlayer.currentMediaItemIndex
-      val currentTrackStartOffset = currentPlaybackSession?.getTrackStartOffsetMs(windowIndex) ?: 0L
-      currentPlayer.bufferedPosition + currentTrackStartOffset
-    } else {
-      currentPlayer.bufferedPosition
-    }
+    return bookRelativeBufferedMs(
+            windowBufferedMs = currentPlayer.bufferedPosition,
+            trackStartOffsetMs = getCurrentTrackStartOffsetMs(),
+            mediaItemCount = currentPlayer.mediaItemCount
+    )
   }
 
   fun getBufferedTimeSeconds(): Double {
