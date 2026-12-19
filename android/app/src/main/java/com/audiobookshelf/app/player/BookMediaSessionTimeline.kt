@@ -1,5 +1,8 @@
 package com.audiobookshelf.app.player
 
+import com.audiobookshelf.app.data.PlaybackSession
+import com.google.android.exoplayer2.Player
+
 /** Whether Android Auto / media session should publish book-relative position and buffer. */
 fun useBookTimeline(mediaItemCount: Int): Boolean = mediaItemCount > 1
 
@@ -33,6 +36,18 @@ fun mediaSessionDurationMs(windowDurationMs: Long, bookDurationMs: Long, mediaIt
   } else {
     windowDurationMs
   }
+}
+
+/** Track offset for [player]'s current window; safe before [PlayerNotificationService.currentPlayer] is set. */
+fun trackStartOffsetMsForPlayer(player: Player, session: PlaybackSession?): Long {
+  if (!useBookTimeline(player.mediaItemCount)) return 0L
+  return session?.getTrackStartOffsetMs(player.currentMediaItemIndex) ?: 0L
+}
+
+/** Book duration for media session when [player] has a multi-file timeline. */
+fun bookDurationMsForMediaSession(player: Player, session: PlaybackSession?): Long {
+  if (!useBookTimeline(player.mediaItemCount)) return player.duration
+  return session?.totalDurationMs ?: 0L
 }
 
 /**

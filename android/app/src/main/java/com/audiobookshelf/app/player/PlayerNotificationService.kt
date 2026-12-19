@@ -464,7 +464,11 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
   }
 
   private fun mediaSessionPlayerFor(realPlayer: Player): Player {
-    return wrapPlayerForMediaSession(realPlayer, ::getCurrentTrackStartOffsetMs, ::getDuration)
+    return wrapPlayerForMediaSession(
+            realPlayer,
+            trackStartOffsetMs = { trackStartOffsetMsForPlayer(realPlayer, currentPlaybackSession) },
+            bookDurationMs = { bookDurationMsForMediaSession(realPlayer, currentPlaybackSession) }
+    )
   }
 
   /*
@@ -1141,13 +1145,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
   }
 
   fun getCurrentTrackStartOffsetMs(): Long {
-    return if (currentPlayer.mediaItemCount > 1) {
-      val windowIndex = currentPlayer.currentMediaItemIndex
-      val currentTrackStartOffset = currentPlaybackSession?.getTrackStartOffsetMs(windowIndex) ?: 0L
-      currentTrackStartOffset
-    } else {
-      0
-    }
+    return trackStartOffsetMsForPlayer(currentPlayer, currentPlaybackSession)
   }
 
   fun getCurrentTime(): Long {
