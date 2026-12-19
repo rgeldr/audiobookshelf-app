@@ -11,6 +11,7 @@ internal class FakeTimelinePlayer(
         var bufferedMs: Long = 0L,
         var durationMs: Long = C.TIME_UNSET,
         var mediaItemCount: Int = 1,
+        var currentMediaItemIndex: Int = 0,
         var speed: Float = 1f
 ) {
   var lastSeekPositionMs: Long? = null
@@ -24,8 +25,11 @@ internal class FakeTimelinePlayer(
             when (method.name) {
               "getCurrentPosition" -> positionMs
               "getBufferedPosition" -> bufferedMs
+              "getContentPosition" -> positionMs
+              "getContentBufferedPosition" -> bufferedMs
               "getDuration" -> durationMs
               "getMediaItemCount" -> mediaItemCount
+              "getCurrentMediaItemIndex" -> currentMediaItemIndex
               "getPlaybackParameters" -> PlaybackParameters(speed)
               "seekTo" -> {
                 if (args != null && args.size == 1) {

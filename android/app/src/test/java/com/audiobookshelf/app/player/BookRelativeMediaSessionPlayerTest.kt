@@ -6,6 +6,10 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+private fun throwingOffset(): Long = throw IllegalStateException("trackStartOffsetMs should not run")
+
+private fun throwingBookDuration(): Long = throw IllegalStateException("bookDurationMs should not run")
+
 class BookRelativeMediaSessionPlayerTest {
   @Test
   fun multiTrack_reportsBookRelativePositionBufferAndDuration() {
@@ -28,6 +32,44 @@ class BookRelativeMediaSessionPlayerTest {
     assertEquals(49_410_000L, wrapped.duration)
     // Real player stays window-local so getCurrentTime() on the service does not double-add.
     assertEquals(642_000L, fake.player.currentPosition)
+  }
+
+  @Test
+  fun singleTrack_timelineReadsDoNotInvokeOffsetOrBookDurationProviders() {
+    val fake =
+            FakeTimelinePlayer(
+                    positionMs = 3_600_000L,
+                    bufferedMs = 3_800_000L,
+                    durationMs = 7_200_000L,
+                    mediaItemCount = 1
+            )
+    val wrapped =
+            BookRelativeMediaSessionPlayer(fake.player, ::throwingOffset, ::throwingBookDuration)
+
+    assertEquals(3_600_000L, wrapped.currentPosition)
+    assertEquals(3_800_000L, wrapped.bufferedPosition)
+    assertEquals(7_200_000L, wrapped.duration)
+    assertEquals(3_600_000L, wrapped.contentPosition)
+    assertEquals(3_800_000L, wrapped.contentBufferedPosition)
+  }
+
+  @Test
+  fun emptyPlaylist_timelineReadsDoNotInvokeOffsetOrBookDurationProviders() {
+    val fake =
+            FakeTimelinePlayer(
+                    positionMs = 1_000L,
+                    bufferedMs = 2_000L,
+                    durationMs = 5_000L,
+                    mediaItemCount = 0
+            )
+    val wrapped =
+            BookRelativeMediaSessionPlayer(fake.player, ::throwingOffset, ::throwingBookDuration)
+
+    assertEquals(1_000L, wrapped.currentPosition)
+    assertEquals(2_000L, wrapped.bufferedPosition)
+    assertEquals(5_000L, wrapped.duration)
+    assertEquals(1_000L, wrapped.contentPosition)
+    assertEquals(2_000L, wrapped.contentBufferedPosition)
   }
 
   @Test
