@@ -2,11 +2,12 @@ package com.audiobookshelf.app.player
 
 import com.google.android.exoplayer2.Player
 import kotlin.math.abs
+import kotlin.math.roundToLong
 
-const val MIN_PAUSE_MS_FOR_REWIND = 10_000L
-const val FIVE_MINUTES_MS = 5 * 60 * 1000L
-const val REWIND_SHORT_MS = 15_000L
-const val REWIND_LONG_MS = 30_000L
+const val DEFAULT_AUTO_REWIND_MIN_PAUSE_MS = 5_000L
+const val DEFAULT_AUTO_REWIND_FULL_PAUSE_MS = 60_000L
+const val DEFAULT_AUTO_REWIND_FULL_REWIND_MS = 15_000L
+const val DEFAULT_AUTO_REWIND_STACK_WINDOW_MS = 30_000L
 
 /** Wall clock and elapsedRealtime should agree. A reboot makes them diverge. */
 const val PAUSE_CLOCK_SKEW_TOLERANCE_MS = 120_000L
@@ -17,11 +18,75 @@ enum class PauseClockOnPrepare {
   Keep
 }
 
-fun computeResumeRewindMs(pauseDurationMs: Long, disableAutoRewind: Boolean): Long {
+data class RewindStackState(
+        val anchorPositionMs: Long? = null,
+        val anchorSetAtElapsedMs: Long? = null
+)
+
+data class ResumeRewindApplyResult(
+        val seekBackMs: Long,
+        val stackState: RewindStackState
+)
+
+fun computeSmartResumeRewindMs(
+        pauseDurationMs: Long,
+        disableAutoRewind: Boolean,
+        minPauseMs: Long = DEFAULT_AUTO_REWIND_MIN_PAUSE_MS,
+        fullPauseMs: Long = DEFAULT_AUTO_REWIND_FULL_PAUSE_MS,
+        fullRewindMs: Long = DEFAULT_AUTO_REWIND_FULL_REWIND_MS
+): Long {
   if (disableAutoRewind) return 0L
-  if (pauseDurationMs < MIN_PAUSE_MS_FOR_REWIND) return 0L
-  if (pauseDurationMs <= FIVE_MINUTES_MS) return REWIND_SHORT_MS
-  return REWIND_LONG_MS
+  if (pauseDurationMs < minPauseMs) return 0L
+  val effectiveFullPauseMs = maxOf(fullPauseMs, minPauseMs)
+  if (pauseDurationMs >= effectiveFullPauseMs) return fullRewindMs
+  if (effectiveFullPauseMs == minPauseMs) return fullRewindMs
+  val fraction =
+          (pauseDurationMs - minPauseMs).toDouble() / (effectiveFullPauseMs - minPauseMs).toDouble()
+  return (fullRewindMs * fraction).roundToLong()
+}
+
+/** Legacy fixed-tier rewind (pre smart auto-rewind). Used only to document stacking behavior in tests. */
+fun computeLegacyResumeRewindMs(pauseDurationMs: Long, disableAutoRewind: Boolean): Long {
+  if (disableAutoRewind) return 0L
+  if (pauseDurationMs < 10_000L) return 0L
+  if (pauseDurationMs <= 5 * 60 * 1000L) return 15_000L
+  return 30_000L
+}
+
+fun applyResumeRewindWithStacking(
+        currentPositionMs: Long,
+        requestedRewindMs: Long,
+        stackState: RewindStackState,
+        nowElapsedMs: Long,
+        stackWindowMs: Long = DEFAULT_AUTO_REWIND_STACK_WINDOW_MS
+): ResumeRewindApplyResult {
+  if (requestedRewindMs <= 0L) {
+    return ResumeRewindApplyResult(seekBackMs = 0L, stackState = stackState)
+  }
+  val rawTargetMs = currentPositionMs - requestedRewindMs
+  val anchorPosition = stackState.anchorPositionMs
+  val anchorAt = stackState.anchorSetAtElapsedMs
+  val effectiveTargetMs =
+          if (anchorPosition != null &&
+                          anchorAt != null &&
+                          nowElapsedMs - anchorAt <= stackWindowMs
+          ) {
+            maxOf(rawTargetMs, anchorPosition)
+          } else {
+            rawTargetMs
+          }
+  val seekBackMs = maxOf(0L, currentPositionMs - effectiveTargetMs)
+  if (seekBackMs <= 0L) {
+    return ResumeRewindApplyResult(seekBackMs = 0L, stackState = stackState)
+  }
+  return ResumeRewindApplyResult(
+          seekBackMs = seekBackMs,
+          stackState =
+                  RewindStackState(
+                          anchorPositionMs = effectiveTargetMs,
+                          anchorSetAtElapsedMs = nowElapsedMs
+                  )
+  )
 }
 
 fun pauseDurationMs(
@@ -41,10 +106,6 @@ fun pauseDurationMs(
   return elapsedDelta
 }
 
-/**
- * A cold start has no previous session. Keep a stored clock only when it belongs to the
- * book about to play. Switching books drops it.
- */
 fun pauseClockOnPrepare(
         previousMediaItemId: String?,
         nextMediaItemId: String,
@@ -58,17 +119,14 @@ fun pauseClockOnPrepare(
   return PauseClockOnPrepare.Clear
 }
 
-/** A user seek while paused cancels the rewind. Preparing a session also seeks, and must not. */
 fun userSeekClearsPauseClock(userInitiatedSeek: Boolean, playWhenReady: Boolean): Boolean {
   return userInitiatedSeek && !playWhenReady
 }
 
-/** Maps/navigation ducking resumes by itself. A later play press is explicit and may rewind. */
 fun shouldSkipAudioFocusAutoResume(audioFocusLoss: Boolean, explicitUserResume: Boolean): Boolean {
   return audioFocusLoss && !explicitUserResume
 }
 
-/** Seek and track changes while playback is armed are not a pause/resume. */
 fun discontinuitySuppressesResumeRewind(reason: Int, playWhenReady: Boolean): Boolean {
   if (!playWhenReady) return false
   return reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION ||
@@ -98,11 +156,20 @@ fun clampRewindMs(
 fun shouldApplyResumeRewind(
         pauseDurationMs: Long?,
         disableAutoRewind: Boolean,
-        replayFromStart: Boolean
+        replayFromStart: Boolean,
+        minPauseMs: Long = DEFAULT_AUTO_REWIND_MIN_PAUSE_MS,
+        fullPauseMs: Long = DEFAULT_AUTO_REWIND_FULL_PAUSE_MS,
+        fullRewindMs: Long = DEFAULT_AUTO_REWIND_FULL_REWIND_MS
 ): Boolean {
   if (replayFromStart || disableAutoRewind) return false
   if (pauseDurationMs == null) return false
-  return computeResumeRewindMs(pauseDurationMs, disableAutoRewind = false) > 0L
+  return computeSmartResumeRewindMs(
+                  pauseDurationMs,
+                  disableAutoRewind = false,
+                  minPauseMs = minPauseMs,
+                  fullPauseMs = fullPauseMs,
+                  fullRewindMs = fullRewindMs
+          ) > 0L
 }
 
 fun shouldRecordPauseClock(playWhenReadyChangeReason: Int): Boolean {
@@ -111,4 +178,30 @@ fun shouldRecordPauseClock(playWhenReadyChangeReason: Int): Boolean {
 
 fun pauseClockFromAudioFocus(playWhenReadyChangeReason: Int): Boolean {
   return playWhenReadyChangeReason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS
+}
+
+/**
+ * Simulates repeated pause/resume cycles for tests. [gapBetweenCyclesMs] is wall time after each
+ * resume before the next pause starts.
+ */
+fun simulateResumeRewindCycles(
+        startPositionMs: Long,
+        pauseDurationsMs: List<Long>,
+        gapBetweenCyclesMs: Long,
+        rewindForPauseMs: (Long) -> Long,
+        stackWindowMs: Long = DEFAULT_AUTO_REWIND_STACK_WINDOW_MS
+): Long {
+  var position = startPositionMs
+  var stack = RewindStackState()
+  var elapsed = 0L
+  for (pauseMs in pauseDurationsMs) {
+    elapsed += pauseMs
+    val requested = rewindForPauseMs(pauseMs)
+    val bounded = clampRewindMs(requested, position, null, null)
+    val applied = applyResumeRewindWithStacking(position, bounded, stack, elapsed, stackWindowMs)
+    position -= applied.seekBackMs
+    stack = applied.stackState
+    elapsed += gapBetweenCyclesMs
+  }
+  return startPositionMs - position
 }

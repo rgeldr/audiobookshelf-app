@@ -45,6 +45,9 @@ class AudioPlayer: NSObject {
     private var queueItemStatusObserver:NSKeyValueObservation?
     
     private var isRebuildingQueue = false
+
+    private var pausedAtMs: Double?
+    private var rewindStackState = RewindStackState()
     
     // Sleep timer values
     internal var sleepTimeChapterStopAt: Double?
@@ -311,8 +314,47 @@ class AudioPlayer: NSObject {
             return
         }
         
-        // Determine where we are starting playback
-        let currentTime = allowSeekBack ? PlayerTimeUtils.calcSeekBackTime(currentTime: session.currentTime, lastPlayedMs: session.updatedAt) : session.currentTime
+        var currentTime = session.currentTime
+        if allowSeekBack {
+            let deviceSettings = Database.shared.getDeviceSettings()
+            if !deviceSettings.disableAutoRewind {
+                let nowMs = Date().timeIntervalSince1970 * 1000
+                let pauseMs: Double
+                if let pausedAt = pausedAtMs {
+                    pauseMs = nowMs - pausedAt
+                } else {
+                    pauseMs = 0
+                }
+                let bookTime = self.getCurrentTime() ?? session.currentTime
+                let requested = PlayerTimeUtils.computeSmartResumeRewindMs(
+                    pauseDurationMs: pauseMs,
+                    disableAutoRewind: false,
+                    minPauseMs: PlayerTimeUtils.deviceMinPauseMs(),
+                    fullPauseMs: PlayerTimeUtils.deviceFullPauseMs()
+                )
+                let chapterStart = session.getCurrentChapter()?.start
+                let trackStart: Double? =
+                    session.chapters.isEmpty && session.audioTracks.count > 1
+                    ? session.audioTracks[self.currentTrackIndex].startOffset
+                    : nil
+                let bounded = PlayerTimeUtils.clampRewindMs(
+                    requestedRewindMs: requested,
+                    currentTimeMs: bookTime,
+                    chapterStartMs: chapterStart,
+                    trackStartMs: trackStart
+                )
+                let nowElapsed = ProcessInfo.processInfo.systemUptime * 1000
+                let applied = PlayerTimeUtils.applyResumeRewindWithStacking(
+                    currentPositionMs: bookTime,
+                    requestedRewindMs: bounded,
+                    stackState: rewindStackState,
+                    nowElapsedMs: nowElapsed
+                )
+                rewindStackState = applied.stackState
+                currentTime = bookTime - applied.seekBackMs
+            }
+        }
+        pausedAtMs = nil
         
         // Sync our new playback position
         Task { await PlayerProgress.shared.syncFromPlayer(currentTime: currentTime, includesPlayProgress: self.isPlaying(), isStopping: false) }
@@ -350,6 +392,7 @@ class AudioPlayer: NSObject {
         guard self.isInitialized() else { return }
         
         AbsLogger.info(message:"PAUSE: Pausing playback")
+        pausedAtMs = Date().timeIntervalSince1970 * 1000
         DispatchQueue.runOnMainQueue {
             self.audioPlayer.pause()
         }
@@ -420,6 +463,11 @@ class AudioPlayer: NSObject {
         AbsLogger.info(message:"SEEK: Seek to \(to) from \(from)")
 
         guard let playbackSession = self.getPlaybackSession() else { return }
+
+        if self.status == .paused {
+            rewindStackState = RewindStackState()
+            pausedAtMs = nil
+        }
 
         let indexOfSeek = getItemIndexForTime(time: to)
         AbsLogger.info(message:"SEEK: Seek to index \(indexOfSeek) | Current index \(self.currentTrackIndex)")

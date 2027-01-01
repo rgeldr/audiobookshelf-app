@@ -310,6 +310,8 @@ public class AbsDatabase: CAPPlugin, CAPBridgedPlugin {
         let downloadUsingCellular = call.getString("downloadUsingCellular") ?? "ALWAYS"
         let streamingUsingCellular = call.getString("streamingUsingCellular") ?? "ALWAYS"
         let disableSleepTimerFadeOut = call.getBool("disableSleepTimerFadeOut") ?? false
+        let autoRewindMinPauseSeconds = call.getInt("autoRewindMinPauseSeconds") ?? 5
+        let autoRewindFullPauseSeconds = call.getInt("autoRewindFullPauseSeconds") ?? 60
         let settings = DeviceSettings()
         settings.disableAutoRewind = disableAutoRewind
         settings.enableAltView = enableAltView
@@ -322,6 +324,8 @@ public class AbsDatabase: CAPPlugin, CAPBridgedPlugin {
         settings.downloadUsingCellular = downloadUsingCellular
         settings.streamingUsingCellular = streamingUsingCellular
         settings.disableSleepTimerFadeOut = disableSleepTimerFadeOut
+        settings.autoRewindMinPauseSeconds = autoRewindMinPauseSeconds
+        settings.autoRewindFullPauseSeconds = max(autoRewindFullPauseSeconds, autoRewindMinPauseSeconds)
 
         Database.shared.setDeviceSettings(deviceSettings: settings)
 
