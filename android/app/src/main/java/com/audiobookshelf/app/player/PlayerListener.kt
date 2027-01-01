@@ -61,6 +61,7 @@ class PlayerListener(var playerNotificationService:PlayerNotificationService) : 
                     userSeekClearsPauseClock(ResumePauseClock.consumeUserSeek(), playing.playWhenReady)
     ) {
       ResumePauseClock.clear(DeviceManager.dbManager)
+      ResumePauseClock.clearRewindStack()
     }
     if (discontinuitySuppressesResumeRewind(reason, playing.playWhenReady)) {
       ResumePauseClock.suppressNextResumeRewind = true
@@ -161,6 +162,7 @@ class PlayerListener(var playerNotificationService:PlayerNotificationService) : 
     if (shouldSkipAudioFocusAutoResume(ResumePauseClock.audioFocusLoss, explicit)) {
       Log.d(tag, "Skipping resume rewind for audio-focus auto-resume")
       ResumePauseClock.clear(DeviceManager.dbManager)
+      ResumePauseClock.clearRewindStack()
       return
     }
     val pauseMs = ResumePauseClock.currentPauseDurationMs()
@@ -170,25 +172,58 @@ class PlayerListener(var playerNotificationService:PlayerNotificationService) : 
       }
       return
     }
-    val disabled = DeviceManager.deviceData.deviceSettings?.disableAutoRewind == true
+    val settings = DeviceManager.deviceData.deviceSettings
+    val disabled = settings?.disableAutoRewind == true
     val replayFromStart = playerNotificationService.shouldSkipResumeRewindOnPlay()
     if (replayFromStart) {
       ResumePauseClock.clear(DeviceManager.dbManager)
+      ResumePauseClock.clearRewindStack()
       return
     }
-    if (shouldApplyResumeRewind(pauseMs, disabled, replayFromStart = false)) {
-      val requested = computeResumeRewindMs(pauseDurationMs = pauseMs, disableAutoRewind = disabled)
+    settings?.applyNormalizedAutoRewindPauseSeconds()
+    val minPauseMs = settings?.autoRewindMinPauseMs ?: DEFAULT_AUTO_REWIND_MIN_PAUSE_MS
+    val fullPauseMs = settings?.autoRewindFullPauseMs ?: DEFAULT_AUTO_REWIND_FULL_PAUSE_MS
+    val fullRewindMs = DEFAULT_AUTO_REWIND_FULL_REWIND_MS
+    if (shouldApplyResumeRewind(
+                    pauseMs,
+                    disabled,
+                    replayFromStart = false,
+                    minPauseMs = minPauseMs,
+                    fullPauseMs = fullPauseMs,
+                    fullRewindMs = fullRewindMs
+            )
+    ) {
+      val requested =
+              computeSmartResumeRewindMs(
+                      pauseDurationMs = pauseMs,
+                      disableAutoRewind = disabled,
+                      minPauseMs = minPauseMs,
+                      fullPauseMs = fullPauseMs,
+                      fullRewindMs = fullRewindMs
+              )
       val currentTime = playerNotificationService.getCurrentTime()
-      val seekBackTime =
+      val chapterBounded =
               clampRewindMs(
                       requestedRewindMs = requested,
                       currentTimeMs = currentTime,
                       chapterStartMs = playerNotificationService.chapterStartMsForResumeRewind(),
                       trackStartMs = playerNotificationService.trackStartMsForResumeRewind()
               )
-      Log.d(tag, "Resume rewind pauseMs=$pauseMs seekBackTime=$seekBackTime")
-      if (seekBackTime > 0L) {
-        playerNotificationService.seekBackward(seekBackTime)
+      val nowElapsed = android.os.SystemClock.elapsedRealtime()
+      val applied =
+              applyResumeRewindWithStacking(
+                      currentPositionMs = currentTime,
+                      requestedRewindMs = chapterBounded,
+                      stackState = ResumePauseClock.rewindStackState,
+                      nowElapsedMs = nowElapsed
+              )
+      ResumePauseClock.recordRewindStack(applied.stackState)
+      Log.d(
+              tag,
+              "Resume rewind pauseMs=$pauseMs chapterBounded=$chapterBounded seekBackTime=${applied.seekBackMs}"
+      )
+      if (applied.seekBackMs > 0L) {
+        playerNotificationService.seekBackward(applied.seekBackMs)
       }
     }
     ResumePauseClock.suppressNextResumeRewind = false

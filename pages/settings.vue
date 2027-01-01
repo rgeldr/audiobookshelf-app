@@ -54,6 +54,18 @@
       </div>
       <p class="pl-4">{{ $strings.LabelDisableAutoRewind }}</p>
     </div>
+    <div class="py-3 flex items-center">
+      <p class="pr-4 w-36">{{ $strings.LabelAutoRewindMinPause }}</p>
+      <div @click.stop="showAutoRewindMinPauseOptions">
+        <ui-text-input :value="autoRewindMinPauseOption" readonly append-icon="expand_more" style="width: 145px; max-width: 145px" />
+      </div>
+    </div>
+    <div class="py-3 flex items-center">
+      <p class="pr-4 w-36">{{ $strings.LabelAutoRewindFullPause }}</p>
+      <div @click.stop="showAutoRewindFullPauseOptions">
+        <ui-text-input :value="autoRewindFullPauseOption" readonly append-icon="expand_more" style="width: 145px; max-width: 145px" />
+      </div>
+    </div>
     <div v-if="!isiOS" class="flex items-center py-3">
       <div class="w-10 flex justify-center" @click="toggleEnableMp3IndexSeeking">
         <ui-toggle-switch v-model="settings.enableMp3IndexSeeking" @input="saveSettings" />
@@ -194,6 +206,11 @@
 <script>
 import { Dialog } from '@capacitor/dialog'
 import jumpLabelMixin from '@/mixins/jumpLabel'
+import {
+  AUTO_REWIND_PAUSE_SECONDS_OPTIONS,
+  applyAutoRewindSettingsDefaults,
+  normalizeAutoRewindPauseSeconds
+} from '@/utils/autoRewindSettings'
 
 export default {
   mixins: [jumpLabelMixin],
@@ -212,6 +229,8 @@ export default {
         continueSeries: false,
         jumpForwardTime: 10,
         jumpBackwardsTime: 10,
+        autoRewindMinPauseSeconds: 5,
+        autoRewindFullPauseSeconds: 60,
         enableMp3IndexSeeking: false,
         disableShakeToResetSleepTimer: false,
         shakeSensitivity: 'MEDIUM',
@@ -376,6 +395,15 @@ export default {
     jumpBackwardsOption() {
       return this.getJumpLabel(this.settings.jumpBackwardsTime)
     },
+    autoRewindPauseSecondsOptions() {
+      return AUTO_REWIND_PAUSE_SECONDS_OPTIONS
+    },
+    autoRewindMinPauseOption() {
+      return this.getJumpLabel(this.settings.autoRewindMinPauseSeconds)
+    },
+    autoRewindFullPauseOption() {
+      return this.getJumpLabel(this.settings.autoRewindFullPauseSeconds)
+    },
     themeOptionItems() {
       return [
         {
@@ -445,11 +473,18 @@ export default {
           text: this.getJumpLabel(value),
           value: value
         }))
+      else if (this.moreMenuSetting === 'autoRewindMinPause' || this.moreMenuSetting === 'autoRewindFullPause')
+        return this.autoRewindPauseSecondsOptions.map((value) => ({
+          text: this.getJumpLabel(value),
+          value: value
+        }))
       return []
     },
     moreMenuSelected() {
       if (this.moreMenuSetting === 'jumpForward') return this.settings.jumpForwardTime
       if (this.moreMenuSetting === 'jumpBackwards') return this.settings.jumpBackwardsTime
+      if (this.moreMenuSetting === 'autoRewindMinPause') return this.settings.autoRewindMinPauseSeconds
+      if (this.moreMenuSetting === 'autoRewindFullPause') return this.settings.autoRewindFullPauseSeconds
       if (this.moreMenuSetting === 'language') return this.settings.languageCode
       if (this.moreMenuSetting === 'theme') return this.theme
       if (this.moreMenuSetting === 'downloadUsingCellular') return this.settings.downloadUsingCellular
@@ -499,6 +534,14 @@ export default {
       this.moreMenuSetting = 'jumpBackwards'
       this.showMoreMenuDialog = true
     },
+    showAutoRewindMinPauseOptions() {
+      this.moreMenuSetting = 'autoRewindMinPause'
+      this.showMoreMenuDialog = true
+    },
+    showAutoRewindFullPauseOptions() {
+      this.moreMenuSetting = 'autoRewindFullPause'
+      this.showMoreMenuDialog = true
+    },
     showDownloadUsingCellularOptions() {
       this.moreMenuSetting = 'downloadUsingCellular'
       this.showMoreMenuDialog = true
@@ -539,6 +582,12 @@ export default {
         this.saveSettings()
       } else if (this.moreMenuSetting === 'jumpBackwards') {
         this.settings.jumpBackwardsTime = action
+        this.saveSettings()
+      } else if (this.moreMenuSetting === 'autoRewindMinPause') {
+        this.settings.autoRewindMinPauseSeconds = action
+        this.saveSettings()
+      } else if (this.moreMenuSetting === 'autoRewindFullPause') {
+        this.settings.autoRewindFullPauseSeconds = action
         this.saveSettings()
       }
     },
@@ -641,6 +690,13 @@ export default {
     },
     async saveSettings() {
       await this.$hapticsImpact()
+      applyAutoRewindSettingsDefaults(this.settings)
+      const normalized = normalizeAutoRewindPauseSeconds(
+        this.settings.autoRewindMinPauseSeconds,
+        this.settings.autoRewindFullPauseSeconds
+      )
+      this.settings.autoRewindMinPauseSeconds = normalized.autoRewindMinPauseSeconds
+      this.settings.autoRewindFullPauseSeconds = normalized.autoRewindFullPauseSeconds
       const updatedDeviceData = await this.$db.updateDeviceSettings({ ...this.settings })
       if (updatedDeviceData) {
         this.$store.commit('setDeviceData', updatedDeviceData)
@@ -657,6 +713,9 @@ export default {
       this.settings.continueSeries = !!deviceSettings.continueSeries
       this.settings.jumpForwardTime = deviceSettings.jumpForwardTime || 10
       this.settings.jumpBackwardsTime = deviceSettings.jumpBackwardsTime || 10
+      this.settings.autoRewindMinPauseSeconds = deviceSettings.autoRewindMinPauseSeconds || 5
+      this.settings.autoRewindFullPauseSeconds = deviceSettings.autoRewindFullPauseSeconds || 60
+      applyAutoRewindSettingsDefaults(this.settings)
       this.settings.enableMp3IndexSeeking = !!deviceSettings.enableMp3IndexSeeking
 
       this.settings.lockOrientation = deviceSettings.lockOrientation || 'NONE'

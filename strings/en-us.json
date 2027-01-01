@@ -110,6 +110,8 @@
   "LabelAuthorLastFirst": "Author (Last, First)",
   "LabelAuthors": "Authors",
   "LabelAutoDownloadEpisodes": "Auto Download Episodes",
+  "LabelAutoRewindFullPause": "Auto rewind full pause",
+  "LabelAutoRewindMinPause": "Auto rewind minimum pause",
   "LabelAutoRewindTime": "Auto rewind time",
   "LabelAutoSleepTimer": "Auto sleep timer",
   "LabelAutoSleepTimerAutoRewind": "Auto sleep timer auto rewind",

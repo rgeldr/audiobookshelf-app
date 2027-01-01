@@ -33,6 +33,9 @@ object ResumePauseClock {
 
   @Volatile var applyingRewind: Boolean = false
 
+  @Volatile var rewindStackState: RewindStackState = RewindStackState()
+    private set
+
   fun markExplicitUserResume() {
     explicitUserResume = true
   }
@@ -82,6 +85,14 @@ object ResumePauseClock {
     mediaItemId = null
     audioFocusLoss = false
     dbManager.clearResumePauseClock()
+  }
+
+  fun clearRewindStack() {
+    rewindStackState = RewindStackState()
+  }
+
+  fun recordRewindStack(state: RewindStackState) {
+    rewindStackState = state
   }
 
   fun rehydrateIfMatching(dbManager: DbManager, expectedMediaItemId: String) {

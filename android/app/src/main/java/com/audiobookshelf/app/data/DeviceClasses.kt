@@ -173,7 +173,9 @@ data class DeviceSettings(
         var streamingUsingCellular: StreamingUsingCellularSetting,
         var androidAutoBrowseLimitForGrouping: Int,
         var androidAutoBrowseSeriesSequenceOrder: AndroidAutoBrowseSeriesSequenceOrderSetting,
-        var continueSeries: Boolean = false
+        var continueSeries: Boolean = false,
+        var autoRewindMinPauseSeconds: Int = 5,
+        var autoRewindFullPauseSeconds: Int = 60
 ) {
   companion object {
     // Static method to get default device settings
@@ -203,10 +205,29 @@ data class DeviceSettings(
               streamingUsingCellular = StreamingUsingCellularSetting.ALWAYS,
               androidAutoBrowseLimitForGrouping = 100,
               androidAutoBrowseSeriesSequenceOrder = AndroidAutoBrowseSeriesSequenceOrderSetting.ASC,
-              continueSeries = false
+              continueSeries = false,
+              autoRewindMinPauseSeconds = 5,
+              autoRewindFullPauseSeconds = 60
       )
     }
   }
+
+  fun applyNormalizedAutoRewindPauseSeconds() {
+    val normalized =
+            com.audiobookshelf.app.player.normalizeAutoRewindPauseSeconds(
+                    autoRewindMinPauseSeconds,
+                    autoRewindFullPauseSeconds
+            )
+    autoRewindMinPauseSeconds = normalized.first
+    autoRewindFullPauseSeconds = normalized.second
+  }
+
+  @get:JsonIgnore
+  val autoRewindMinPauseMs
+    get() = autoRewindMinPauseSeconds * 1000L
+  @get:JsonIgnore
+  val autoRewindFullPauseMs
+    get() = autoRewindFullPauseSeconds * 1000L
 
   @get:JsonIgnore
   val jumpBackwardsTimeMs

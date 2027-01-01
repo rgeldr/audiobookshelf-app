@@ -536,7 +536,10 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
                     DeviceManager.dbManager.getResumePauseClock()?.mediaItemId
             )
     ) {
-      PauseClockOnPrepare.Clear -> ResumePauseClock.clear(DeviceManager.dbManager)
+      PauseClockOnPrepare.Clear -> {
+        ResumePauseClock.clear(DeviceManager.dbManager)
+        ResumePauseClock.clearRewindStack()
+      }
       PauseClockOnPrepare.Rehydrate ->
               ResumePauseClock.rehydrateIfMatching(DeviceManager.dbManager, playbackSession.mediaItemId)
       PauseClockOnPrepare.Keep -> {}
@@ -1739,6 +1742,7 @@ class PlayerNotificationService : MediaBrowserServiceCompat() {
     clientEventEmitter?.onPlaybackClosed()
 
     ResumePauseClock.clear(DeviceManager.dbManager)
+    ResumePauseClock.clearRewindStack()
     isClosed = true
     DeviceManager.widgetUpdater?.onPlayerClosed()
     stopForeground(Service.STOP_FOREGROUND_REMOVE)

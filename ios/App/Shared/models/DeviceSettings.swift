@@ -20,6 +20,8 @@ class DeviceSettings: Object {
     @Persisted var downloadUsingCellular: String = "ALWAYS"
     @Persisted var streamingUsingCellular: String = "ALWAYS"
     @Persisted var disableSleepTimerFadeOut: Bool = false
+    @Persisted var autoRewindMinPauseSeconds: Int = 5
+    @Persisted var autoRewindFullPauseSeconds: Int = 60
 }
 
 func getDefaultDeviceSettings() -> DeviceSettings {
@@ -38,6 +40,8 @@ func deviceSettingsToJSON(settings: DeviceSettings) -> Dictionary<String, Any> {
         "languageCode": settings.languageCode,
         "downloadUsingCellular": settings.downloadUsingCellular,
         "streamingUsingCellular": settings.streamingUsingCellular,
-        "disableSleepTimerFadeOut": settings.disableSleepTimerFadeOut
+        "disableSleepTimerFadeOut": settings.disableSleepTimerFadeOut,
+        "autoRewindMinPauseSeconds": settings.autoRewindMinPauseSeconds,
+        "autoRewindFullPauseSeconds": settings.autoRewindFullPauseSeconds
     ]
 }
