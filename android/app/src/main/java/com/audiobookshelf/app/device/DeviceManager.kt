@@ -92,6 +92,7 @@ object DeviceManager {
       deviceData.deviceSettings?.androidAutoBrowseSeriesSequenceOrder =
               AndroidAutoBrowseSeriesSequenceOrderSetting.ASC
     }
+    deviceData.deviceSettings?.applyNormalizedAutoRewindPauseSeconds()
   }
 
   /**

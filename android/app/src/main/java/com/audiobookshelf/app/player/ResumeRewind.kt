@@ -28,6 +28,13 @@ data class ResumeRewindApplyResult(
         val stackState: RewindStackState
 )
 
+fun normalizeAutoRewindPauseSeconds(minSeconds: Int, fullSeconds: Int): Pair<Int, Int> {
+  val min = if (minSeconds <= 0) 5 else minSeconds
+  var full = if (fullSeconds <= 0) 60 else fullSeconds
+  if (full < min) full = min
+  return min to full
+}
+
 fun computeSmartResumeRewindMs(
         pauseDurationMs: Long,
         disableAutoRewind: Boolean,

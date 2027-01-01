@@ -180,6 +180,7 @@ class PlayerListener(var playerNotificationService:PlayerNotificationService) : 
       ResumePauseClock.clearRewindStack()
       return
     }
+    settings?.applyNormalizedAutoRewindPauseSeconds()
     val minPauseMs = settings?.autoRewindMinPauseMs ?: DEFAULT_AUTO_REWIND_MIN_PAUSE_MS
     val fullPauseMs = settings?.autoRewindFullPauseMs ?: DEFAULT_AUTO_REWIND_FULL_PAUSE_MS
     val fullRewindMs = DEFAULT_AUTO_REWIND_FULL_REWIND_MS

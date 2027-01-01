@@ -39,7 +39,7 @@ final class PlayerTimeUtilsTests: XCTestCase {
             nowElapsedMs: 1_000
         )
         let second = PlayerTimeUtils.applyResumeRewindWithStacking(
-            currentPositionMs: 86_000,
+            currentPositionMs: 85_000,
             requestedRewindMs: 15_000,
             stackState: first.stackState,
             nowElapsedMs: 2_000
@@ -53,5 +53,27 @@ final class PlayerTimeUtilsTests: XCTestCase {
             PlayerTimeUtils.clampRewindMs(requestedRewindMs: 15_000, currentTimeMs: 100_000, chapterStartMs: 90_000, trackStartMs: nil),
             10_000
         )
+    }
+    
+    func testResumeSeekBackSeconds_fullPauseRewindsFifteenSecondsNotMilliseconds() {
+        let result = PlayerTimeUtils.applyResumeRewindSeconds(
+            pauseDurationMs: 60_000,
+            disableAutoRewind: false,
+            minPauseSeconds: 5,
+            fullPauseSeconds: 60,
+            currentTimeSeconds: 100,
+            chapterStartSeconds: nil,
+            trackStartSeconds: nil,
+            stackState: RewindStackState(),
+            nowElapsedMs: 1_000
+        )
+        XCTAssertEqual(result.seekBackSeconds, 15, accuracy: 0.001)
+        XCTAssertEqual(result.landingSeconds, 85, accuracy: 0.001)
+    }
+    
+    func testNormalizeAutoRewindPauseSeconds_zeroFromStorageUsesDefaults() {
+        let normalized = PlayerTimeUtils.normalizeAutoRewindPauseSeconds(minSeconds: 0, fullSeconds: 0)
+        XCTAssertEqual(normalized.minSeconds, 5)
+        XCTAssertEqual(normalized.fullSeconds, 60)
     }
 }

@@ -321,37 +321,29 @@ class AudioPlayer: NSObject {
                 let nowMs = Date().timeIntervalSince1970 * 1000
                 let pauseMs: Double
                 if let pausedAt = pausedAtMs {
-                    pauseMs = nowMs - pausedAt
+                    pauseMs = max(0, nowMs - pausedAt)
                 } else {
                     pauseMs = 0
                 }
                 let bookTime = self.getCurrentTime() ?? session.currentTime
-                let requested = PlayerTimeUtils.computeSmartResumeRewindMs(
-                    pauseDurationMs: pauseMs,
-                    disableAutoRewind: false,
-                    minPauseMs: PlayerTimeUtils.deviceMinPauseMs(),
-                    fullPauseMs: PlayerTimeUtils.deviceFullPauseMs()
-                )
                 let chapterStart = session.getCurrentChapter()?.start
                 let trackStart: Double? =
                     session.chapters.isEmpty && session.audioTracks.count > 1
                     ? session.audioTracks[self.currentTrackIndex].startOffset
                     : nil
-                let bounded = PlayerTimeUtils.clampRewindMs(
-                    requestedRewindMs: requested,
-                    currentTimeMs: bookTime,
-                    chapterStartMs: chapterStart,
-                    trackStartMs: trackStart
-                )
-                let nowElapsed = ProcessInfo.processInfo.systemUptime * 1000
-                let applied = PlayerTimeUtils.applyResumeRewindWithStacking(
-                    currentPositionMs: bookTime,
-                    requestedRewindMs: bounded,
+                let applied = PlayerTimeUtils.applyResumeRewindSeconds(
+                    pauseDurationMs: pauseMs,
+                    disableAutoRewind: false,
+                    minPauseSeconds: deviceSettings.autoRewindMinPauseSeconds,
+                    fullPauseSeconds: deviceSettings.autoRewindFullPauseSeconds,
+                    currentTimeSeconds: bookTime,
+                    chapterStartSeconds: chapterStart,
+                    trackStartSeconds: trackStart,
                     stackState: rewindStackState,
-                    nowElapsedMs: nowElapsed
+                    nowElapsedMs: ProcessInfo.processInfo.systemUptime * 1000
                 )
                 rewindStackState = applied.stackState
-                currentTime = bookTime - applied.seekBackMs
+                currentTime = applied.landingSeconds
             }
         }
         pausedAtMs = nil

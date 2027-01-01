@@ -212,6 +212,16 @@ data class DeviceSettings(
     }
   }
 
+  fun applyNormalizedAutoRewindPauseSeconds() {
+    val normalized =
+            com.audiobookshelf.app.player.normalizeAutoRewindPauseSeconds(
+                    autoRewindMinPauseSeconds,
+                    autoRewindFullPauseSeconds
+            )
+    autoRewindMinPauseSeconds = normalized.first
+    autoRewindFullPauseSeconds = normalized.second
+  }
+
   @get:JsonIgnore
   val autoRewindMinPauseMs
     get() = autoRewindMinPauseSeconds * 1000L

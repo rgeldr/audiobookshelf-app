@@ -55,6 +55,17 @@ class DeviceSettingsTest {
   }
 
   @Test
+  fun paperZeroAutoRewindPauseFieldsNormalizeToDefaults() {
+    val settings = DeviceSettings.default().copy(
+            autoRewindMinPauseSeconds = 0,
+            autoRewindFullPauseSeconds = 0
+    )
+    settings.applyNormalizedAutoRewindPauseSeconds()
+    assertEquals(5, settings.autoRewindMinPauseSeconds)
+    assertEquals(60, settings.autoRewindFullPauseSeconds)
+  }
+
+  @Test
   fun savedSettingsWithoutTheFieldStayOff() {
     val saved = """
       {
